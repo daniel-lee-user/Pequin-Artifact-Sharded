@@ -1,0 +1,6 @@
+[submodule "third_party/sql-parser"]
+	path = third_party/sql-parser
+	url = https://github.com/hyrise/sql-parser.git
+[submodule "src/store/pequinstore/sharded-query-engine/third_party/sql-parser"]
+	path = src/store/pequinstore/sharded-query-engine/third_party/sql-parser
+	url = https://github.com/hyrise/sql-parser.git

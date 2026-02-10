@@ -217,6 +217,7 @@ include store/pelotonstore/peloton/Rules.mk
 include store/pelotonstore/Rules.mk
 
 include store/pequinstore/query-engine/Rules.mk
+include store/pequinstore/sharded-query-engine/Rules.mk
 include store/pequinstore/Rules.mk
 
 include store/Rules.mk
