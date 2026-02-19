@@ -8,19 +8,19 @@ $(call add-CFLAGS,$(addprefix $(d), \
 	executor/index_scan_executor.cc executor/insert_executor.cc executor/join_executor.cc \
 	executor/limit_executor.cc executor/order_by_executor.cc executor/predicate_evaluator.cc \
 	executor/seq_scan_executor.cc executor/update_executor.cc \
-	function/date_functions.cc index/bplustree_index.cc parser/sql_parser_adapter.cc pipeline/execution_pipeline.cc \
+	function/date_functions.cc index/ordered_map_index.cc parser/sql_parser_adapter.cc pipeline/execution_pipeline.cc \
 	planner/aggregate_plan.cc planner/create_plan.cc planner/delete_plan.cc planner/drop_plan.cc \
 	planner/index_scan_plan.cc planner/insert_plan.cc planner/join_plan.cc planner/limit_plan.cc \
 	planner/order_by_plan.cc planner/seq_scan_plan.cc planner/statement_translator.cc planner/update_plan.cc \
 	storage/table/row.cc translator/ddl_translator.cc translator/dml_translator.cc translator/predicate_builder.cc \
-	translator/select_translator.cc translator/statement_translator.cc translator/utility_translator.cc \
+	translator/scan_plan_factory.cc translator/select_translator.cc translator/statement_translator.cc translator/utility_translator.cc \
 	type/array_type.cc type/bigint_type.cc type/boolean_type.cc type/date_type.cc type/decimal_type.cc \
 	type/integer_parent_type.cc type/integer_type.cc type/numeric_type.cc type/smallint_type.cc \
 	type/timestamp_type.cc type/tinyint_type.cc type/type.cc type/value.cc type/varlen_type.cc \
 	util/string_util.cc interactive_shell.cc \
 	test/main_test.cc test/test_advanced_predicates.cc test/test_architecture.cc test/test_committed_purge.cc \
 	test/test_group_by.cc test/test_join.cc test/test_limit_offset.cc test/test_order_by.cc \
-	test/test_predicates.cc test/test_secondary_index.cc test/test_seq_scan.cc test/test_tpcc.cc \
+	test/test_partial_key_scan.cc test/test_predicates.cc test/test_secondary_index.cc test/test_seq_scan.cc test/test_tpcc.cc \
 	test/test_update_all_rows.cc test/test_update_delete.cc test/test_update_predicates.cc), \
 	-iquote store -iquote store/pequinstore/sharded-query-engine/third_party/sql-parser/src \
 	-iquote store/pequinstore/sharded-query-engine)
@@ -45,7 +45,7 @@ SRCS += $(addprefix $(d), \
 	executor/seq_scan_executor.cc \
 	executor/update_executor.cc \
 	function/date_functions.cc \
-	index/bplustree_index.cc \
+	index/ordered_map_index.cc \
 	parser/sql_parser_adapter.cc \
 	pipeline/execution_pipeline.cc \
 	planner/aggregate_plan.cc \
@@ -64,6 +64,7 @@ SRCS += $(addprefix $(d), \
 	translator/ddl_translator.cc \
 	translator/dml_translator.cc \
 	translator/predicate_builder.cc \
+	translator/scan_plan_factory.cc \
 	translator/select_translator.cc \
 	translator/statement_translator.cc \
 	translator/utility_translator.cc \
@@ -87,10 +88,12 @@ SRCS += $(addprefix $(d), \
 	test/test_advanced_predicates.cc \
 	test/test_architecture.cc \
 	test/test_committed_purge.cc \
+	test/test_concurrent_purge.cc \
 	test/test_group_by.cc \
 	test/test_join.cc \
 	test/test_limit_offset.cc \
 	test/test_order_by.cc \
+	test/test_partial_key_scan.cc \
 	test/test_predicates.cc \
 	test/test_secondary_index.cc \
 	test/test_seq_scan.cc \
@@ -132,7 +135,7 @@ LIB-sharded-query-executor := $(o)executor/abstract_executor.o \
 
 LIB-sharded-query-function := $(o)function/date_functions.o
 
-LIB-sharded-query-index := $(o)index/bplustree_index.o
+LIB-sharded-query-index := $(o)index/ordered_map_index.o
 
 LIB-sharded-query-parser := $(o)parser/sql_parser_adapter.o
 
@@ -158,7 +161,8 @@ LIB-sharded-query-translator := $(o)translator/ddl_translator.o \
 	$(o)translator/predicate_builder.o \
 	$(o)translator/select_translator.o \
 	$(o)translator/statement_translator.o \
-	$(o)translator/utility_translator.o
+	$(o)translator/utility_translator.o \
+	$(o)translator/scan_plan_factory.o
 
 LIB-sharded-query-type := $(o)type/array_type.o \
 	$(o)type/bigint_type.o \
@@ -249,6 +253,12 @@ $(o)test-committed-purge: $(LIB-sharded-query-catalog) $(LIB-sharded-query-commo
 	$(LIB-sharded-query-storage) $(LIB-sharded-query-translator) $(LIB-sharded-query-type) \
 	$(LIB-sharded-query-util) $(LIB-sharded-query-sqlparser) .obj/store/common/timestamp.o $(o)test/test_committed_purge.o
 
+$(o)test-concurrent-purge: $(LIB-sharded-query-catalog) $(LIB-sharded-query-common) $(LIB-sharded-query-executor) \
+	$(LIB-sharded-query-expression) $(LIB-sharded-query-function) $(LIB-sharded-query-index) \
+	$(LIB-sharded-query-parser) $(LIB-sharded-query-pipeline) $(LIB-sharded-query-planner) \
+	$(LIB-sharded-query-storage) $(LIB-sharded-query-translator) $(LIB-sharded-query-type) \
+	$(LIB-sharded-query-util) $(LIB-sharded-query-sqlparser) .obj/store/common/timestamp.o $(o)test/test_concurrent_purge.o
+
 $(o)test-limit-offset: $(LIB-sharded-query-catalog) $(LIB-sharded-query-common) $(LIB-sharded-query-executor) \
 	$(LIB-sharded-query-expression) $(LIB-sharded-query-function) $(LIB-sharded-query-index) \
 	$(LIB-sharded-query-parser) $(LIB-sharded-query-pipeline) $(LIB-sharded-query-planner) \
@@ -279,6 +289,12 @@ $(o)test-tpcc: $(LIB-sharded-query-catalog) $(LIB-sharded-query-common) $(LIB-sh
 	$(LIB-sharded-query-storage) $(LIB-sharded-query-translator) $(LIB-sharded-query-type) \
 	$(LIB-sharded-query-util) $(LIB-sharded-query-sqlparser) .obj/store/common/timestamp.o $(o)test/test_tpcc.o
 
+$(o)test-partial-key-scan: $(LIB-sharded-query-catalog) $(LIB-sharded-query-common) $(LIB-sharded-query-executor) \
+	$(LIB-sharded-query-expression) $(LIB-sharded-query-function) $(LIB-sharded-query-index) \
+	$(LIB-sharded-query-parser) $(LIB-sharded-query-pipeline) $(LIB-sharded-query-planner) \
+	$(LIB-sharded-query-storage) $(LIB-sharded-query-translator) $(LIB-sharded-query-type) \
+	$(LIB-sharded-query-util) $(LIB-sharded-query-sqlparser) .obj/store/common/timestamp.o $(o)test/test_partial_key_scan.o
+
 # Interactive shell executable
 $(o)sharddb: $(LIB-sharded-query-catalog) $(LIB-sharded-query-common) $(LIB-sharded-query-executor) \
 	$(LIB-sharded-query-expression) $(LIB-sharded-query-function) $(LIB-sharded-query-index) \
@@ -288,5 +304,5 @@ $(o)sharddb: $(LIB-sharded-query-catalog) $(LIB-sharded-query-common) $(LIB-shar
 
 BINS += $(o)sharddb-test $(o)test-update-delete $(o)test-architecture $(o)test-seq-scan $(o)test-predicates \
 	$(o)test-advanced-predicates $(o)test-update-predicates $(o)test-update-all-rows $(o)test-secondary-index \
-	$(o)test-committed-purge $(o)test-limit-offset $(o)test-order-by $(o)test-group-by $(o)test-join \
-	$(o)test-tpcc $(o)sharddb
+	$(o)test-committed-purge $(o)test-concurrent-purge $(o)test-limit-offset $(o)test-order-by $(o)test-group-by $(o)test-join \
+	$(o)test-tpcc $(o)test-partial-key-scan $(o)sharddb

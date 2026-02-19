@@ -1,7 +1,9 @@
 #include "statement_translator.h"
+#include "scan_plan_factory.h"
 #include "../planner/insert_plan.h"
 #include "../planner/update_plan.h"
 #include "../planner/delete_plan.h"
+#include "../planner/seq_scan_plan.h"
 #include "../type/value_factory.h"
 #include <iostream>
 
@@ -117,21 +119,37 @@ std::unique_ptr<planner::AbstractPlan> StatementTranslator::TranslateUpdate(cons
     return nullptr;
   }
 
-  // Parse WHERE clause into predicate expression tree
-  std::unique_ptr<planner::PredicateExpression> predicate_expr;
+  // Parse WHERE clause and create appropriate SELECT plan
+  std::unique_ptr<planner::AbstractPlan> select_plan;
   if (stmt->where) {
-    predicate_expr = BuildPredicateExpression(stmt->where);
+    auto predicate_expr = BuildPredicateExpression(stmt->where);
     if (!predicate_expr) {
       std::cerr << "Error: Failed to build predicate expression from WHERE clause" << std::endl;
       return nullptr;
     }
+    
+    // Use ScanPlanFactory to create optimal scan plan (IndexScan or SeqScan)
+    select_plan = ScanPlanFactory::CreateScanPlan(
+        catalog_,
+        table_name,
+        std::move(predicate_expr),
+        std::vector<std::string>{}  // Select all columns
+    );
+  } else {
+    // No WHERE clause - create SeqScan that selects all rows
+    select_plan = ScanPlanFactory::CreateScanPlan(
+        catalog_,
+        table_name,
+        nullptr,  // No predicate - select all rows
+        std::vector<std::string>{}  // Select all columns
+    );
   }
 
   return std::make_unique<planner::UpdatePlan>(
       std::move(table_name),
       std::move(update_columns),
       std::move(update_values),
-      std::move(predicate_expr),
+      std::move(select_plan),
       current_version_id_);
 }
 
@@ -145,23 +163,30 @@ std::unique_ptr<planner::AbstractPlan> StatementTranslator::TranslateDelete(cons
     return nullptr;
   }
 
-  // Parse WHERE clause to extract primary key column-value pairs
-  // This supports composite keys in any order in the WHERE clause
-  if (!stmt->expr) {
-    std::cerr << "Error: DELETE requires a WHERE clause with primary key" << std::endl;
-    return nullptr;
-  }
-
-  // Extract key column-value pairs from WHERE clause
-  std::map<std::string, type::Value> key_map;
-  if (!ExtractKeyColumnValues(stmt->expr, key_map)) {
-    std::cerr << "Error: Failed to extract primary key values from WHERE clause" << std::endl;
+  // Parse WHERE clause and create appropriate SELECT plan
+  std::unique_ptr<planner::AbstractPlan> select_plan;
+  if (stmt->expr) {
+    auto predicate_expr = BuildPredicateExpression(stmt->expr);
+    if (!predicate_expr) {
+      std::cerr << "Error: Failed to build predicate expression from WHERE clause" << std::endl;
+      return nullptr;
+    }
+    
+    // Use ScanPlanFactory to create optimal scan plan (IndexScan or SeqScan)
+    select_plan = ScanPlanFactory::CreateScanPlan(
+        catalog_,
+        table_name,
+        std::move(predicate_expr),
+        std::vector<std::string>{}  // Select all columns
+    );
+  } else {
+    std::cerr << "Error: DELETE requires a WHERE clause" << std::endl;
     return nullptr;
   }
 
   return std::make_unique<planner::DeletePlan>(
       std::move(table_name),
-      std::move(key_map),
+      std::move(select_plan),
       current_version_id_);
 }
 

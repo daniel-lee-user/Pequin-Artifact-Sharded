@@ -73,6 +73,9 @@ ExecutionResult SeqScanExecutor::Execute(const QueryContext& context) {
   // Full table scan - iterate over all keys
   std::vector<const storage::Row*> matching_rows;
   
+  // Include purged versions if this query is running in undo_delete (purge) mode
+  bool include_purged = context.IsUndoDelete();
+  
   table->ForEachRow(version_id, [&](const std::string& key, const storage::Row* row) {
     // Apply predicates
     bool matches = true;
@@ -87,7 +90,7 @@ ExecutionResult SeqScanExecutor::Execute(const QueryContext& context) {
       // Zero-copy: just store the pointer
       matching_rows.push_back(row);
     }
-  });
+  }, include_purged);
   
   return ExecutionResult::SelectSuccessFromRows(std::move(matching_rows), std::move(column_names), schema);
 

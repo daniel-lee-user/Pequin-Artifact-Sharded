@@ -2,7 +2,7 @@
 
 #include <cstdint>
 #include <limits>
-#include "common/timestamp.h"
+#include "store/common/timestamp.h"
 
 namespace sharddb {
 

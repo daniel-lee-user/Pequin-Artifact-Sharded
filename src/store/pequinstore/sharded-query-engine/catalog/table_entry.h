@@ -4,7 +4,7 @@
 #include <map>
 #include "../storage/table/table.h"
 #include "../common/internal_types.h"
-#include "../index/bplustree_index.h"
+#include "../index/ordered_map_index.h"
 #include "tbb/concurrent_map.h"
 #include "table_schema.h"
 
@@ -35,13 +35,13 @@ class TableEntry {
   // --- Index operations ---
   bool CreateIndex(const std::string& index_name, const std::vector<uint32_t>& columns, const VersionId& current_version);
   bool DropIndex(const std::string& index_name);
-  index::BPlusTreeIndex* GetIndex(const std::string& index_name);
-  const std::map<std::string, std::unique_ptr<index::BPlusTreeIndex>>& GetAllIndexes() const {
+  index::OrderedMapIndex* GetIndex(const std::string& index_name);
+  const std::map<std::string, std::unique_ptr<index::OrderedMapIndex>>& GetAllIndexes() const {
     return indexes_;
   }
   
   // Find best index for a given predicate
-  index::BPlusTreeIndex* SelectBestIndex(const std::vector<uint32_t>& filter_columns);
+  index::OrderedMapIndex* SelectBestIndex(const std::vector<uint32_t>& filter_columns);
 
   // --- DML operations (forwarded to Table) ---
   // Takes values by rvalue reference to avoid unnecessary copies
@@ -60,7 +60,7 @@ class TableEntry {
   
   // Secondary indexes: map from index name to a concurrent map
   // The concurrent map uses composite key: "secondary_key|primary_key" -> VersionedValue pointer
-  std::map<std::string, std::unique_ptr<index::BPlusTreeIndex>> indexes_;
+  std::map<std::string, std::unique_ptr<index::OrderedMapIndex>> indexes_;
 };
 
 }  // namespace catalog

@@ -339,9 +339,11 @@ void ExecutionPipeline::ExecutePlan(const planner::AbstractPlan* plan, const Que
       break;
   }
 
-  // Print error if execution failed
+  // Print error and throw exception if execution failed
   if (exec_result.IsError()) {
-    std::cerr << "Error: " << exec_result.status.Message() << std::endl;
+    std::string error_msg = exec_result.status.Message();
+    std::cerr << "Error: " << error_msg << std::endl;
+    throw std::runtime_error(error_msg);
   }
 }
 

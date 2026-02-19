@@ -16,14 +16,6 @@ class UpdateExecutor : public AbstractExecutor {
  private:
   const planner::UpdatePlan* plan_;
   catalog::Catalog* catalog_;
-  
-  // Helper methods for different update modes
-  ExecutionResult ExecutePredicateUpdate(const QueryContext& context,
-                                         catalog::TableEntry* table_entry);
-  ExecutionResult ExecuteKeyBasedUpdate(const QueryContext& context,
-                                         catalog::TableEntry* table_entry);
-  ExecutionResult ExecuteUpdateAllRows(const QueryContext& context,
-                                        catalog::TableEntry* table_entry);
 };
 
 }  // namespace executor

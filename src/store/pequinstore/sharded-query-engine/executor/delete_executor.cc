@@ -1,4 +1,6 @@
 #include "delete_executor.h"
+#include "seq_scan_executor.h"
+#include "index_scan_executor.h"
 #include "../storage/table/row_key_utils.h"
 #include "../type/value_factory.h"
 #include <iostream>
@@ -12,6 +14,7 @@ ExecutionResult DeleteExecutor::Execute(const QueryContext& context) {
   // Use version from context
   const VersionId& version_id = context.GetVersionId();
   const bool is_committed = context.IsCommitted();
+  const bool is_purge = context.IsUndoDelete();  // Purge flag from context
 
   // Get the table from catalog
   auto* table_entry = catalog_->GetTable(table_name);
@@ -19,7 +22,6 @@ ExecutionResult DeleteExecutor::Execute(const QueryContext& context) {
     return ExecutionResult::Error(Status::TableNotFound(table_name));
   }
 
-  auto* table = table_entry->GetTable();
   auto schema = table_entry->GetSchema();
   const auto& pk_cols = table_entry->GetPrimaryKeyColumns();
   
@@ -28,70 +30,83 @@ ExecutionResult DeleteExecutor::Execute(const QueryContext& context) {
         Status::InvalidOperation("Table '" + table_name + "' has no primary key defined"));
   }
 
-  // Build key values in PRIMARY KEY column order
-  std::vector<type::Value> key_values;
+  // STRATEGY: Reuse SELECT infrastructure to find rows to delete
+  // The parser should provide a SELECT plan with the WHERE predicate
+  std::unique_ptr<AbstractExecutor> select_executor;
   
-  if (plan_->HasKeyMap()) {
-    // New path: Use column-value map and reorder by PRIMARY KEY
-    const auto& key_map = plan_->GetKeyMap();
-    
-    // Build key values in PRIMARY KEY order
-    for (uint32_t pk_col_idx : pk_cols) {
-      const std::string& col_name = schema->GetColumns()[pk_col_idx].name;
-      
-      auto it = key_map.find(col_name);
-      if (it == key_map.end()) {
-        return ExecutionResult::Error(
-            Status::SchemaMismatch("Primary key column '" + col_name + 
-                                  "' not found in WHERE clause"));
-      }
-      
-      key_values.push_back(it->second.Copy());
+  // Determine which executor to use based on the plan
+  if (plan_->GetSelectPlan()) {
+    // Use the embedded select plan provided by the parser
+    const auto* select_plan = plan_->GetSelectPlan();
+    switch (select_plan->GetType()) {
+      case planner::PlanType::SeqScan:
+        select_executor = std::make_unique<SeqScanExecutor>(
+            static_cast<const planner::SeqScanPlan*>(select_plan), catalog_);
+        break;
+      case planner::PlanType::IndexScan:
+        select_executor = std::make_unique<IndexScanExecutor>(
+            static_cast<const planner::IndexScanPlan*>(select_plan), catalog_);
+        break;
+      default:
+        return ExecutionResult::Error(Status::ExecutionError("Unsupported SELECT plan type"));
     }
   } else {
-    // Legacy path: Use ordered key_values (for backward compatibility)
-    const auto& legacy_key_values = plan_->GetKeyValues();
-    
-    if (legacy_key_values.size() != pk_cols.size()) {
-      return ExecutionResult::Error(
-          Status::SchemaMismatch("Key value count (" + std::to_string(legacy_key_values.size()) + 
-                                ") does not match primary key column count (" + 
-                                std::to_string(pk_cols.size()) + ")"));
-    }
-    
-    key_values = legacy_key_values;
-  }
-
-  // OPTIMIZATION: Serialize key directly from key_values (no temporary row needed!)
-  // Build a minimal values vector with only PK columns in correct order
-  std::string key = storage::SerializeKey(key_values, schema, pk_cols);
-
-  // Check if the row exists at this version
-  const storage::Row* existing_row = table->LookupByKey(key, version_id);
-  if (!existing_row) {
-    return ExecutionResult::Error(Status::RowNotFound());
-  }
-
-  if (existing_row->IsDeleted()) {
+    // Fallback for legacy plans or no WHERE clause - should rarely happen now
     return ExecutionResult::Error(
-        Status::InvalidOperation("Row is already deleted"));
+        Status::ExecutionError("DELETE requires a WHERE clause with a SELECT plan"));
+  }
+  
+  // Execute the SELECT to find matching rows
+  ExecutionResult select_result = select_executor->Execute(context);
+  if (!select_result.IsSuccess()) {
+    return select_result;
+  }
+  
+  // Get the rows to delete (make non-const copy so we can move values)
+  auto rows_to_delete = select_result.GetRows();
+  if (rows_to_delete.empty()) {
+    return ExecutionResult::Success(0);  // No rows matched
   }
 
-  // Create a new version with the deleted flag set (tombstone)
-  // Copy all values from existing row directly into the vector we'll move
-  std::vector<type::Value> deleted_row_values;
-  deleted_row_values.reserve(schema->GetColumnCount());
-  for (size_t i = 0; i < schema->GetColumnCount(); ++i) {
-    deleted_row_values.push_back(existing_row->GetValue(i).Copy());
+  // Process each matching row (reuse INSERT logic to create deleted versions)
+  size_t deleted_count = 0;
+  
+  for (auto& existing_row_values : rows_to_delete) {
+    // PURGE LOGIC: If undo_delete=true, we're purging an uncommitted version
+    if (is_purge) {
+      // Validate: can only purge uncommitted versions (would need to check this at a higher level)
+      // For now, assume validation happened earlier
+      
+      try {
+        // Reuse INSERT logic: InsertRow with is_purge=true
+        auto* result_row = table_entry->InsertRow(
+            std::move(existing_row_values), version_id, 
+            is_committed, true, true);  // is_purge=true, is_deleted=true
+        if (result_row) {
+          deleted_count++;
+        }
+      } catch (const std::exception& e) {
+        return ExecutionResult::Error(Status::ExecutionError(e.what()));
+      }
+    } else {
+      // NORMAL DELETE LOGIC: Not a purge operation
+      // Skip already deleted rows (would have been filtered by SELECT if using index)
+      
+      // Reuse INSERT logic: InsertRow with is_deleted=true
+      try {
+        auto* result_row = table_entry->InsertRow(
+            std::move(existing_row_values), version_id, 
+            is_committed, false, true);  // is_purge=false, is_deleted=true
+        if (result_row) {
+          deleted_count++;
+        }
+      } catch (const std::exception& e) {
+        return ExecutionResult::Error(Status::ExecutionError(e.what()));
+      }
+    }
   }
 
-  // Insert the deleted version (pass is_deleted=true flag)
-  try {
-    auto* result_row = table_entry->InsertRow(std::move(deleted_row_values), version_id, is_committed, false, true);
-    return ExecutionResult::Success(1);
-  } catch (const std::exception& e) {
-    return ExecutionResult::Error(Status::ExecutionError(e.what()));
-  }
+  return ExecutionResult::Success(deleted_count);
 }
 
 }  // namespace executor

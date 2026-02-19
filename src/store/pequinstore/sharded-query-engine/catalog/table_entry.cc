@@ -18,7 +18,7 @@ bool TableEntry::CreateIndex(const std::string& index_name, const std::vector<ui
   }
   
   // Create new index
-  auto index = std::make_unique<index::BPlusTreeIndex>(
+  auto index = std::make_unique<index::OrderedMapIndex>(
       index_name, name_, columns, schema_.get());
   
   // Populate index with existing data from all rows
@@ -52,7 +52,7 @@ bool TableEntry::DropIndex(const std::string& index_name) {
   return true;
 }
 
-index::BPlusTreeIndex* TableEntry::GetIndex(const std::string& index_name) {
+index::OrderedMapIndex* TableEntry::GetIndex(const std::string& index_name) {
   auto it = indexes_.find(index_name);
   if (it != indexes_.end()) {
     return it->second.get();
@@ -60,9 +60,9 @@ index::BPlusTreeIndex* TableEntry::GetIndex(const std::string& index_name) {
   return nullptr;
 }
 
-index::BPlusTreeIndex* TableEntry::SelectBestIndex(const std::vector<uint32_t>& filter_columns) {
+index::OrderedMapIndex* TableEntry::SelectBestIndex(const std::vector<uint32_t>& filter_columns) {
   // Simple heuristic: find an index that covers the most filter columns
-  index::BPlusTreeIndex* best_index = nullptr;
+  index::OrderedMapIndex* best_index = nullptr;
   size_t best_match_count = 0;
   
   for (const auto& [name, index] : indexes_) {
@@ -90,10 +90,11 @@ index::BPlusTreeIndex* TableEntry::SelectBestIndex(const std::vector<uint32_t>& 
 
 storage::Row* TableEntry::InsertRow(std::vector<type::Value>&& values, const VersionId& vid, bool committed, bool is_purge, bool is_deleted) {
   // First, update all secondary indexes with the values (before moving them)
-  if (!indexes_.empty()) {
+  // IMPORTANT: Skip index updates for purged rows - they should be invisible to indexes
+  std::string primary_key = storage::SerializeKey(values, schema_.get(), primary_key_cols_);
+  if (!indexes_.empty() && !is_purge) {
     // OPTIMIZATION: Serialize key directly from values vector (no temporary Row needed!)
     // This eliminates a full row copy when indexes exist
-    std::string primary_key = storage::SerializeKey(values, schema_.get(), primary_key_cols_);
     
     for (auto& [name, index] : indexes_) {
       const auto& idx_cols = index->GetIndexedColumns();
@@ -111,7 +112,7 @@ storage::Row* TableEntry::InsertRow(std::vector<type::Value>&& values, const Ver
   }
   
   // Insert into table (this moves the values)
-  auto* row = table_->InsertRow(std::move(values), vid, committed, is_purge, is_deleted);
+  auto* row = table_->Insert(primary_key, std::move(values), vid, committed, is_purge, is_deleted);
   
   return row;
 }

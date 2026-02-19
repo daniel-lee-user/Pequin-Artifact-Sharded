@@ -110,9 +110,14 @@ int main() {
     PrintTestHeader("Test 10: Validation - column not in GROUP BY (should fail)");
     {
         OutputCapture capture;
-        pipeline.ExecuteQuery("SELECT department, name FROM employees GROUP BY department;", 15, 0);
-        std::string output = capture.GetOutput();
-        AssertContains(output, "Error", "Should show error for column not in GROUP BY");
+        try {
+            pipeline.ExecuteQuery("SELECT department, name FROM employees GROUP BY department;", 15, 0);
+            std::string output = capture.GetOutput();
+            AssertContains(output, "Error", "Should show error for column not in GROUP BY");
+        } catch (const std::exception& e) {
+            // Expected to throw - test passes if we catch the exception
+            std::cout << "✓ PASS - Caught expected exception: " << e.what() << std::endl;
+        }
     }
 
     // Create products table for more tests

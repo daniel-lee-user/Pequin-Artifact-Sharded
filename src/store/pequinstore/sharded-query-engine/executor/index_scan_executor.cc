@@ -13,8 +13,11 @@ namespace executor {
 struct IndexKeyBounds {
   std::vector<type::Value> lower_bound;
   std::vector<type::Value> upper_bound;
+  std::vector<type::Value> prefix;       // For partial composite key matches
   bool is_point_lookup = false;  // true if lower == upper for all keys
   bool has_bounds = false;        // true if we extracted meaningful bounds
+  bool is_partial_key = false;    // true if we have a prefix match (some but not all keys)
+  size_t num_exact_matches = 0;   // Number of leading columns with exact matches
 };
 
 // Extract index key bounds from predicate for the indexed columns
@@ -179,6 +182,30 @@ IndexKeyBounds ExtractIndexKeyBounds(
     }
   }
   
+  // Check for partial composite key scenario - leading columns have exact matches
+  // but not all columns are specified. This is perfect for prefix-based range scans.
+  if (bounds.has_bounds && !bounds.is_point_lookup) {
+    // Count consecutive exact matches from the beginning
+    size_t consecutive_exact = 0;
+    for (size_t i = 0; i < indexed_columns.size(); ++i) {
+      if (has_exact[i]) {
+        consecutive_exact = i + 1;
+      } else {
+        break;  // Stop at first non-exact column
+      }
+    }
+    
+    if (consecutive_exact > 0 && consecutive_exact < indexed_columns.size()) {
+      // We have a partial key match - build prefix from exact matches
+      bounds.is_partial_key = true;
+      bounds.num_exact_matches = consecutive_exact;
+      bounds.prefix.reserve(consecutive_exact);
+      for (size_t i = 0; i < consecutive_exact; ++i) {
+        bounds.prefix.push_back(bounds.lower_bound[i].Copy());
+      }
+    }
+  }
+  
   return bounds;
 }
 
@@ -280,10 +307,11 @@ ExecutionResult IndexScanExecutor::Execute(const QueryContext& context) {
         }
       }
       
-      std::string key = storage::SerializeKey(key_values, schema, pk_columns);
-      
-      // Direct key lookup
-      single_row = table->LookupByKey(key, version_id);
+  std::string key = storage::SerializeKey(key_values, schema, pk_columns);
+
+  // Direct key lookup. Include purged versions if in purge mode
+  bool include_purged = context.IsUndoDelete();
+  single_row = table->LookupByKey(key, version_id, include_purged);
     }
   }
   
@@ -291,7 +319,7 @@ ExecutionResult IndexScanExecutor::Execute(const QueryContext& context) {
     // Primary key optimization path - process single row
     std::vector<const storage::Row*> matching_rows;
     
-    if (single_row && !single_row->IsDeleted()) {
+  if (single_row && !single_row->IsDeleted()) {
       // Still need to check remaining predicates
       bool matches = true;
       if (predicate) {
@@ -316,6 +344,11 @@ ExecutionResult IndexScanExecutor::Execute(const QueryContext& context) {
       // Point lookup optimization - exact match on all indexed columns
       // lower bound should be the key to lookup
       index_entries = index->Lookup(bounds.lower_bound, version_id);
+    } else if (bounds.is_partial_key) {
+      // Partial composite key scenario - use prefix-based range scan
+      // Example: WHERE first_pk = X AND second_pk = Y (but third_pk is unspecified)
+      // This efficiently scans only entries matching the prefix
+      index_entries = index->PrefixScan(bounds.prefix, version_id);
     } else {
       // Range scan with extracted bounds
       index_entries = index->RangeScan(bounds.lower_bound, bounds.upper_bound, version_id);
@@ -341,7 +374,11 @@ ExecutionResult IndexScanExecutor::Execute(const QueryContext& context) {
     
     // Use primary key to lookup the row in the table
     // Use the query's version_id, not the entry's version_id
-    const storage::Row* row = table->LookupByKey(entry.primary_key, version_id);
+  // Use the query's include_purged flag when performing table lookup
+  bool include_purged = context.IsUndoDelete();
+  const storage::Row* row = table->LookupByKey(entry.primary_key, version_id, include_purged);
+    
+    // Skip deleted or purged rows - LookupByKey returns nullptr for purged rows
     if (!row || row->IsDeleted()) {
       continue;
     }

@@ -1,4 +1,5 @@
 #include "statement_translator.h"
+#include "scan_plan_factory.h"
 #include "../planner/index_scan_plan.h"
 #include "../planner/limit_plan.h"
 #include "../planner/order_by_plan.h"
@@ -102,57 +103,13 @@ std::unique_ptr<planner::AbstractPlan> StatementTranslator::TranslateSelect(cons
     }
   }
 
-  // Check if we can use an index scan
-  if (catalog_ && predicate_expr) {
-    auto* table_entry = catalog_->GetTable(table_name);
-    if (table_entry) {
-      // Extract column names from predicate
-      std::vector<std::string> predicate_columns;
-      ExtractPredicateColumns(predicate_expr.get(), predicate_columns);
-      
-      // Check if any of the predicate columns have an index
-      for (const auto& col_name : predicate_columns) {
-        // Get the column index
-        const auto* schema = table_entry->GetSchema();
-        const auto& columns = schema->GetColumns();
-        
-        uint32_t col_idx = 0;
-        bool found_column = false;
-        for (size_t i = 0; i < columns.size(); ++i) {
-          if (columns[i].name == col_name) {
-            col_idx = static_cast<uint32_t>(i);
-            found_column = true;
-            break;
-          }
-        }
-        
-        if (found_column) {
-          // Check if there's an index that starts with this column
-          const auto& all_indexes = table_entry->GetAllIndexes();
-          for (const auto& [index_name, index] : all_indexes) {
-            const auto& indexed_cols = index->GetIndexedColumns();
-            if (!indexed_cols.empty() && indexed_cols[0] == col_idx) {
-              // Found an index! Use IndexScanPlan
-              auto scan_plan = std::make_unique<IndexScanPlan>(
-                  std::move(table_name),
-                  index_name,
-                  std::move(projection_columns),
-                  std::move(predicate_expr),
-                  std::move(children));
-              
-              // Wrap in GROUP BY, ORDER BY, then LIMIT
-              auto grouped_plan = WrapWithGroupByIfNeeded(std::move(scan_plan), stmt);
-              auto ordered_plan = WrapWithOrderByIfNeeded(std::move(grouped_plan), stmt);
-              return WrapWithLimitIfNeeded(std::move(ordered_plan), stmt);
-            }
-          }
-        }
-      }
-    }
-  }
-
-  // No suitable index found, use sequential scan
-  auto scan_plan = std::make_unique<SeqScanPlan>(std::move(table_name), std::move(predicate_expr), std::move(projection_columns), std::move(children));
+  // Use ScanPlanFactory to create optimal scan plan (IndexScan or SeqScan)
+  auto scan_plan = ScanPlanFactory::CreateScanPlan(
+      catalog_,
+      std::move(table_name),
+      std::move(predicate_expr),
+      std::move(projection_columns),
+      std::move(children));
   
   // Wrap in GROUP BY, ORDER BY, then LIMIT
   auto grouped_plan = WrapWithGroupByIfNeeded(std::move(scan_plan), stmt);

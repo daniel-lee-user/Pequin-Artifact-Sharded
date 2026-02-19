@@ -35,6 +35,7 @@ struct JoinMetadata {
   std::vector<storage::Table*> tables;                 // Tables in join order
   std::vector<const catalog::TableSchema*> schemas;     // Schemas in join order
   std::vector<std::string> table_names;                 // Table names for column qualification
+  bool include_purged = false;  // Whether to include purged versions when looking up rows
   
   // Column name to (table_index, column_index) mapping
   std::unordered_map<std::string, std::pair<size_t, size_t>> column_map;
@@ -76,7 +77,7 @@ struct JoinMetadata {
     }
     
     const storage::Row* row = tables[table_idx]->LookupByKey(
-        tuple.primary_keys[table_idx], version_id);
+        tuple.primary_keys[table_idx], version_id, include_purged);
     
     if (!row || row->IsDeleted()) {
       return type::ValueFactory::GetNullValueByType(type::TypeId::INTEGER);
@@ -134,6 +135,9 @@ struct ExecutionResult {
   
   // Version ID for join result materialization
   VersionId version_id = VersionId(UINT64_MAX, 0);
+  
+  // Whether to include purged versions when looking up rows
+  bool include_purged = false;
   
   // New: For join results (zero-copy with row ID mappings)
   bool is_join_result = false;
@@ -203,7 +207,7 @@ struct ExecutionResult {
         // Get the row from this table using primary key
         storage::Table* table = join_metadata->tables[table_idx];
         const storage::Row* row_ptr = table->LookupByKey(
-            tuple.primary_keys[table_idx], version_id);
+            tuple.primary_keys[table_idx], version_id, this->include_purged);
         
         if (!row_ptr || row_ptr->IsDeleted()) {
           // Row not found or deleted - add NULLs
@@ -295,7 +299,8 @@ struct ExecutionResult {
       std::vector<JoinTuple> join_tuples,
       std::shared_ptr<JoinMetadata> join_metadata,
       std::vector<std::string> column_names,
-      const VersionId& version_id) {
+      const VersionId& version_id,
+      bool include_purged = false) {
     
     ExecutionResult result;
     result.status = Status::OK();
@@ -303,6 +308,7 @@ struct ExecutionResult {
     result.join_metadata = std::move(join_metadata);
     result.column_names = std::move(column_names);
     result.version_id = version_id;
+    result.include_purged = include_purged;
     result.is_join_result = true;
     result.rows_affected = result.join_tuples.size();
     return result;

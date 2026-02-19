@@ -34,6 +34,7 @@ ExecutionResult JoinExecutor::Execute(const QueryContext& context) {
   
   // Create join metadata
   auto join_metadata = std::make_shared<JoinMetadata>();
+  join_metadata->include_purged = context.IsUndoDelete();  // Propagate purge mode
   join_metadata->AddTable(table_1, schema_1, table_name_1);
   join_metadata->AddTable(table_2, schema_2, table_name_2);
   
@@ -54,15 +55,16 @@ ExecutionResult JoinExecutor::Execute(const QueryContext& context) {
   std::vector<RowData> left_rows;
   std::vector<RowData> right_rows;
   
-  // Collect left table rows
+  // Collect left table rows (include purged if in purge mode)
+  bool include_purged = context.IsUndoDelete();
   table_1->ForEachRow(version_id, [&](const std::string& key, const storage::Row* row) {
     left_rows.push_back({key, row});
-  });
+  }, include_purged);
   
-  // Collect right table rows
+  // Collect right table rows (include purged if in purge mode)
   table_2->ForEachRow(version_id, [&](const std::string& key, const storage::Row* row) {
     right_rows.push_back({key, row});
-  });
+  }, include_purged);
   
   // Perform join based on join type
   if (join_type == planner::JoinType::INNER) {
@@ -165,10 +167,10 @@ ExecutionResult JoinExecutor::Execute(const QueryContext& context) {
       const storage::Row* right_row = nullptr;
       
       if (tuple.primary_keys.size() >= 1 && !tuple.primary_keys[0].empty()) {
-        left_row = table_1->LookupByKey(tuple.primary_keys[0], version_id);
+        left_row = table_1->LookupByKey(tuple.primary_keys[0], version_id, include_purged);
       }
       if (tuple.primary_keys.size() >= 2 && !tuple.primary_keys[1].empty()) {
-        right_row = table_2->LookupByKey(tuple.primary_keys[1], version_id);
+        right_row = table_2->LookupByKey(tuple.primary_keys[1], version_id, include_purged);
       }
       
       // Evaluate WHERE predicate on the joined row
@@ -204,7 +206,8 @@ ExecutionResult JoinExecutor::Execute(const QueryContext& context) {
       std::move(join_tuples),
       std::move(join_metadata),
       std::move(column_names),
-      version_id);
+      version_id,
+      context.IsUndoDelete());
 }
 
 std::unique_ptr<AbstractExecutor> JoinExecutor::CreateChildExecutor(const planner::AbstractPlan* child_plan) {

@@ -38,8 +38,13 @@ struct IndexVersionedValue {
   }
 };
 
-// Thread-safe secondary index using TBB concurrent_map
-class BPlusTreeIndex {
+// Thread-safe secondary index using TBB concurrent_map (ordered map structure)
+// This provides an ordered index over secondary key columns, supporting:
+// - Point lookups: exact key match
+// - Range scans: keys within [lower, upper] bounds
+// - Prefix scans: keys matching a prefix pattern
+// - Multi-versioning: maintains version history per indexed key
+class OrderedMapIndex {
  public:
   using KeyType = std::vector<type::Value>;
   
@@ -51,12 +56,12 @@ class BPlusTreeIndex {
   // TBB concurrent_map that maps index key to a set of versioned values
   using IndexMap = tbb::concurrent_map<KeyType, std::set<IndexVersionedValue>, KeyComparator>;
   
-  BPlusTreeIndex(std::string index_name,
-                 std::string table_name,
-                 std::vector<uint32_t> indexed_columns,
-                 const catalog::TableSchema* schema);
+  OrderedMapIndex(std::string index_name,
+                  std::string table_name,
+                  std::vector<uint32_t> indexed_columns,
+                  const catalog::TableSchema* schema);
   
-  ~BPlusTreeIndex() = default;
+  ~OrderedMapIndex() = default;
   
   // Index operations - take by const ref or rvalue ref to avoid unnecessary copies
   void Insert(KeyType&& key, const std::string& primary_key, const VersionId& vid);
