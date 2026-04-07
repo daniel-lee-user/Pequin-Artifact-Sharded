@@ -785,6 +785,7 @@ DEFINE_int32(tpcc_payment_ratio, 43, "ratio of payment transactions to other"
 DEFINE_int32(tpcc_order_status_ratio, 4, "ratio of order_status transactions to other"
     " transaction types (for tpcc)");
 DEFINE_bool(static_w_id, false, "force clients to use same w_id for each treansaction");
+DEFINE_bool(use_reflexive_query, true, "use reflexive query for benchmarks for peloton");
 
 /**
  * TPC-CH settings.
@@ -1126,7 +1127,7 @@ int main(int argc, char **argv) {
     TableWriter table_writer(FLAGS_data_file_path, false);
 
     //Set up a bunch of Tables: Num_tables many; with num_items...
-    const std::vector<std::pair<std::string, std::string>> &column_names_and_types = {{"key", "INT"}, {"value", (FLAGS_value_size < 0 ? "INT" : "VARCHAR")}}; //switch value type depending on FLAG
+    const std::vector<std::pair<std::string, std::string>> &column_names_and_types = {{"rwkey", "INT"}, {"value", (FLAGS_value_size < 0 ? "INT" : "VARCHAR(255)")}}; //switch value type depending on FLAG
     const std::vector<uint32_t> &primary_key_col_idx = {0};
         //Create Table
         
@@ -1583,7 +1584,8 @@ int main(int argc, char **argv) {
                                                  false,   //FLAGS_pequin_parallel_queries);
                                                  FLAGS_pequin_use_semantic_cc,
                                                  FLAGS_pequin_use_active_read_set,
-                                                 0UL, 0UL); //monotonicity grace (first & second)
+                                                 0UL, 0UL, //monotonicity grace (first & second)
+                                                 false, 1000UL, 5000UL, 0UL); // query profiling & left join rows (server-side settings)
 
         pequinstore::Parameters params(FLAGS_indicus_sign_messages,
                                         FLAGS_indicus_validate_proofs, FLAGS_indicus_hash_digest,
@@ -1605,7 +1607,8 @@ int main(int argc, char **argv) {
 																			  false,
                                         FLAGS_indicus_sign_client_proposals,
                                         0,
-                                        query_params);
+                                        query_params,
+                                        false); // shouldn't matter whether sharded db is used or not client side (hopefully)
 
         Notice("Warmup secs: %d", FLAGS_warmup_secs);
         client = new pequinstore::Client(config, clientId,
@@ -1848,7 +1851,8 @@ int main(int argc, char **argv) {
             FLAGS_tpcc_delivery_ratio, FLAGS_tpcc_payment_ratio,
             FLAGS_tpcc_order_status_ratio, FLAGS_tpcc_stock_level_ratio,
             FLAGS_static_w_id, FLAGS_abort_backoff,
-            FLAGS_retry_aborted, FLAGS_max_backoff, FLAGS_max_attempts, FLAGS_message_timeout);
+            FLAGS_retry_aborted, FLAGS_max_backoff, FLAGS_max_attempts, FLAGS_message_timeout, 
+            FLAGS_use_reflexive_query);
         break;
       case BENCH_SMALLBANK_SYNC:
         UW_ASSERT(syncClient != nullptr);
@@ -1929,7 +1933,8 @@ int main(int argc, char **argv) {
                 FLAGS_tpcc_delivery_ratio, FLAGS_tpcc_payment_ratio,
                 FLAGS_tpcc_order_status_ratio, FLAGS_tpcc_stock_level_ratio,
                 FLAGS_static_w_id, FLAGS_abort_backoff,
-                FLAGS_retry_aborted, FLAGS_max_backoff, FLAGS_max_attempts, FLAGS_message_timeout);
+                FLAGS_retry_aborted, FLAGS_max_backoff, FLAGS_max_attempts, FLAGS_message_timeout,
+                FLAGS_use_reflexive_query);
           }
           break;
       }

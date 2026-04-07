@@ -5,6 +5,7 @@
 #include "../planner/seq_scan_plan.h"
 #include "../planner/index_scan_plan.h"
 #include "../planner/order_by_plan.h"
+#include <cstdint>
 #include <iostream>
 
 namespace sharddb {
@@ -57,25 +58,34 @@ ExecutionResult LimitExecutor::Execute(const QueryContext& context) {
   if (!child_result.IsSuccess()) {
     return child_result;  // Propagate error
   }
-
-  // Apply OFFSET and LIMIT to the result
-  std::vector<std::vector<type::Value>> limited_rows;
-  const auto all_rows = child_result.GetRows();  // Materialize rows from ResultRow format
-
-  // Skip OFFSET rows
-  size_t start_idx = std::min(static_cast<size_t>(offset), all_rows.size());
-  
-  // Take up to LIMIT rows after offset
-  size_t end_idx = std::min(start_idx + static_cast<size_t>(limit), all_rows.size());
-  
-  for (size_t i = start_idx; i < end_idx; ++i) {
-    limited_rows.push_back(all_rows[i]);
+  if(child_result.result_rows.size() == 0) {
+    // empty child result
+    return std::move(child_result);
   }
 
-  // Return result with limited rows but same column names
-  return ExecutionResult::SelectSuccess(
-      std::move(limited_rows),
-      std::move(child_result.column_names));
+  // Apply OFFSET and LIMIT directly on result_rows — avoids materializing Values.
+  auto& rows = child_result.result_rows;
+
+  // Skip OFFSET rows
+  size_t start_idx = std::min(static_cast<size_t>(offset), rows.size());
+  
+  // Take up to LIMIT rows after offset
+  size_t end_idx = rows.size();
+  if (limit != UINT64_MAX) {
+    end_idx = std::min(start_idx + static_cast<size_t>(limit), rows.size());
+  }
+  
+  // Erase rows outside the [start_idx, end_idx) window.
+  // Erase tail first so indices stay valid.
+  if (end_idx < rows.size()) {
+    rows.erase(rows.begin() + end_idx, rows.end());
+  }
+  if (start_idx > 0) {
+    rows.erase(rows.begin(), rows.begin() + start_idx);
+  }
+  child_result.rows_affected = rows.size();
+
+  return std::move(child_result);
 }
 
 }  // namespace executor

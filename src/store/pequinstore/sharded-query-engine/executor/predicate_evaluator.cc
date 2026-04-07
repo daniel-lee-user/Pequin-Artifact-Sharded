@@ -38,7 +38,7 @@ bool PredicateEvaluator::Evaluate(const storage::Row* row,
       return EvaluateComparison(row, schema, static_cast<const ComparisonExpression*>(expr));
     
     default:
-      std::cerr << "Warning: Unsupported predicate expression type" << std::endl;
+      Warning("Warning: Unsupported predicate expression type");
       return false;
   }
 }
@@ -50,8 +50,7 @@ bool PredicateEvaluator::EvaluateComparison(const storage::Row* row,
   
   int col_idx = schema->GetColumnIndex(expr->GetColumnName());
   if (col_idx < 0) {
-    std::cerr << "Warning: Column '" << expr->GetColumnName() 
-              << "' not found in predicate evaluation" << std::endl;
+    Warning("Warning: Column '%s' not found in predicate evaluation %s", expr->GetColumnName().c_str(), expr->ToString().c_str());
     return false;
   }
   

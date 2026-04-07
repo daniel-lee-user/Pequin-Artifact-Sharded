@@ -89,10 +89,12 @@ ExecutionResult UpdateExecutor::Execute(const QueryContext& context) {
       existing_row_values[col_idx] = update_values[i].Copy();
     }
 
-    // Reuse INSERT logic: InsertRow to create the updated version
+    // Reuse INSERT logic: InsertRow to create the updated version with transaction metadata
     try {
       auto* updated_row = table_entry->InsertRow(
-          std::move(existing_row_values), version_id, is_committed);
+          std::move(existing_row_values), version_id, is_committed, false, false,
+          context.GetTxnDigest(), context.IsForceMaterialized(),
+          context.GetCommitProof());
       if (updated_row) {
         updated_count++;
       }

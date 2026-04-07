@@ -38,6 +38,30 @@ class Catalog {
       auto table = std::make_unique<storage::Table>(
           name, schema_ptr, primary_key_cols);
       auto entry = std::make_unique<TableEntry>(name, schema_ptr, std::move(table));
+
+      // Auto-create a primary key index so the query planner can route
+      // equality predicates on PK columns to IndexScan (which uses the fast
+      // direct hash-map lookup path).
+      if (!primary_key_cols.empty()) {
+        VersionId genesis(0, 0);
+        entry->CreateIndex(name + "_pk", primary_key_cols, genesis);
+        Warning("Creating pk index %s on table %s", (name + "_pk").c_str(), name.c_str());
+
+        // For composite PKs, also create multiple indices on the trailing key columns
+        // (everything after the first PK column).  This lets queries that
+        // filter on secondary PK columns (but not the leading one) still
+        // benefit from an index scan.
+        // if (primary_key_cols.size() >= 2) {
+        //   for(int i = 1; i < primary_key_cols.size(); i ++) {
+        //     entry->CreateIndex(schema_ptr->GetColumnName(i), {primary_key_cols[i]}, genesis);
+        //     Warning("Creating pk subindex %s on table %s", schema_ptr->GetColumnName(i).c_str(), name.c_str());
+        //   }
+        //   // std::vector<uint32_t> trailing(primary_key_cols.begin() + 1,
+        //   //                                primary_key_cols.end());
+        //   // entry->CreateIndex(name + "_pk_trailing", trailing, genesis);
+        // }
+      }
+
       acc->second = std::move(entry);
       return acc->second.get();
     }

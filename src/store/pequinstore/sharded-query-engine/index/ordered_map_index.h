@@ -54,7 +54,11 @@ class OrderedMapIndex {
   };
   
   // TBB concurrent_map that maps index key to a set of versioned values
-  using IndexMap = tbb::concurrent_map<KeyType, std::set<IndexVersionedValue>, KeyComparator>;
+  struct VersionSet {
+    mutable std::shared_mutex mutex;
+    std::set<IndexVersionedValue> set;
+} ;
+  using IndexMap = tbb::concurrent_map<KeyType, VersionSet, KeyComparator>;
   
   OrderedMapIndex(std::string index_name,
                   std::string table_name,

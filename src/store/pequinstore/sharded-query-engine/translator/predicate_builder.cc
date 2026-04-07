@@ -1,44 +1,11 @@
 #include "statement_translator.h"
 #include "../type/value_factory.h"
+#include "../catalog/table_schema.h"
 #include <iostream>
 #include <map>
 
 namespace sharddb {
 namespace parser {
-
-// Helper function to convert hsql::Expr to Value (used by ExtractKeyValues)
-static type::Value ExprToValue(const hsql::Expr* expr) {
-  using namespace type;
-  
-  if (!expr) {
-    // Return a safe placeholder for NULL
-    return Value(TypeId::INTEGER, 0);
-  }
-
-  switch (expr->type) {
-    case hsql::kExprLiteralInt:
-      return ValueFactory::GetIntegerValue(static_cast<int32_t>(expr->ival));
-    
-    case hsql::kExprLiteralFloat:
-      return ValueFactory::GetDecimalValue(expr->fval);
-    
-    case hsql::kExprLiteralString:
-      if (expr->name) {
-        return ValueFactory::GetVarcharValue(std::string(expr->name));
-      }
-      return ValueFactory::GetNullValueByType(TypeId::VARCHAR);
-    
-    case hsql::kExprLiteralNull:
-      // Return INTEGER NULL instead of INVALID
-      return ValueFactory::GetNullValueByType(TypeId::INTEGER);
-    
-    default:
-      std::cerr << "ExprToValue: Unsupported expression type " << expr->type 
-                << ", treating as NULL INTEGER" << std::endl;
-      // Return INTEGER NULL instead of INVALID to avoid crashes
-      return ValueFactory::GetNullValueByType(TypeId::INTEGER);
-  }
-}
 
 std::unique_ptr<planner::PredicateExpression> StatementTranslator::BuildPredicateExpression(const hsql::Expr* expr) {
   using namespace planner;
@@ -240,151 +207,164 @@ void StatementTranslator::ExtractPredicateColumns(const planner::PredicateExpres
   }
 }
 
-// Legacy helper functions for backward compatibility
-bool StatementTranslator::ExtractPredicates(const hsql::Expr* expr, std::vector<planner::Predicate>& predicates) {
+// ---------------------------------------------------------------------------
+// Predicate decomposition for join pushdown & hash-join key extraction
+// ---------------------------------------------------------------------------
+
+// Classify a single (non-AND) predicate node:
+//   0 = left-only, 1 = right-only, 2 = cross-table equality (hash-joinable),
+//   3 = cross-table other (residual), 4 = unknown / both / OR tree.
+static int ClassifyPredicate(
+    const planner::PredicateExpression* pred,
+    const catalog::TableSchema* left_schema,
+    const catalog::TableSchema* right_schema,
+    const std::string& left_table,
+    const std::string& right_table) {
   using namespace planner;
-  
-  if (!expr) return false;
 
-  // Handle AND expressions - recursively extract from both sides
-  if (expr->type == hsql::kExprOperator && expr->opType == hsql::kOpAnd) {
-    if (expr->expr && !ExtractPredicates(expr->expr, predicates)) {
-      return false;
+  // ComparisonExpression — column vs constant → belongs to exactly one table
+  if (auto* comp = dynamic_cast<const ComparisonExpression*>(pred)) {
+    const std::string& tbl = comp->GetTableName();
+    const std::string& col = comp->GetColumnName();
+    if (!tbl.empty()) {
+      return (tbl == left_table) ? 0 : (tbl == right_table) ? 1 : 4;
     }
-    if (expr->expr2 && !ExtractPredicates(expr->expr2, predicates)) {
-      return false;
-    }
-    return true;
+    // Unqualified — resolve by schema
+    bool in_left  = left_schema->GetColumnIndex(col) >= 0;
+    bool in_right = right_schema->GetColumnIndex(col) >= 0;
+    if (in_left && !in_right) return 0;
+    if (in_right && !in_left) return 1;
+    // Ambiguous — treat as residual
+    return 4;
   }
 
-  // Handle OR expressions
-  if (expr->type == hsql::kExprOperator && expr->opType == hsql::kOpOr) {
-    if (expr->expr && !ExtractPredicates(expr->expr, predicates)) {
-      return false;
-    }
-    if (expr->expr2 && !ExtractPredicates(expr->expr2, predicates)) {
-      return false;
-    }
-    return true;
-  }
-
-  // Handle NOT expressions
-  if (expr->type == hsql::kExprOperator && expr->opType == hsql::kOpNot) {
-    if (expr->expr && !ExtractPredicates(expr->expr, predicates)) {
-      return false;
-    }
-    return true;
-  }
-
-  // Handle IS NULL
-  if (expr->type == hsql::kExprOperator && expr->opType == hsql::kOpIsNull) {
-    if (expr->expr && expr->expr->type == hsql::kExprColumnRef) {
-      std::string column_name = expr->expr->name ? expr->expr->name : "";
-      if (column_name.empty()) return false;
-      
-      type::Value null_value = type::ValueFactory::GetNullValueByType(type::TypeId::INTEGER);
-      predicates.push_back({std::move(column_name), "IS NULL", std::move(null_value)});
-      return true;
-    }
-  }
-
-  // Handle comparison operators
-  if (expr->type == hsql::kExprOperator) {
-    if (expr->expr && expr->expr->type == hsql::kExprColumnRef && expr->expr2) {
-      std::string column_name = expr->expr->name ? expr->expr->name : "";
-      if (column_name.empty()) return false;
-
-      std::string op;
-      switch (expr->opType) {
-        case hsql::kOpEquals:        op = "="; break;
-        case hsql::kOpNotEquals:     op = "!="; break;
-        case hsql::kOpLess:          op = "<"; break;
-        case hsql::kOpLessEq:        op = "<="; break;
-        case hsql::kOpGreater:       op = ">"; break;
-        case hsql::kOpGreaterEq:     op = ">="; break;
-        case hsql::kOpLike:          op = "LIKE"; break;
-        case hsql::kOpNotLike:       op = "NOT LIKE"; break;
-        case hsql::kOpILike:         op = "ILIKE"; break;
-        case hsql::kOpIn:            op = "IN"; break;
-        case hsql::kOpBetween:       op = "BETWEEN"; break;
-        default:
-          std::cerr << "Warning: Unsupported operator " << expr->opType << " in WHERE clause" << std::endl;
-          return false;
+  // ColumnComparisonExpression — two columns, possibly cross-table
+  if (auto* cc = dynamic_cast<const ColumnComparisonExpression*>(pred)) {
+    // Determine which table each side belongs to
+    auto side = [&](const std::string& tbl, const std::string& col) -> int {
+      // -1=unknown, 0=left, 1=right
+      if (!tbl.empty()) {
+        if (tbl == left_table) return 0;
+        if (tbl == right_table) return 1;
+        return -1;
       }
-
-      type::Value value = ExprToValue(expr->expr2);
-      predicates.push_back({std::move(column_name), std::move(op), std::move(value)});
-      return true;
+      bool in_l = left_schema->GetColumnIndex(col) >= 0;
+      bool in_r = right_schema->GetColumnIndex(col) >= 0;
+      if (in_l && !in_r) return 0;
+      if (in_r && !in_l) return 1;
+      return -1;  // ambiguous
+    };
+    int ls = side(cc->GetLeftTable(), cc->GetLeftColumn());
+    int rs = side(cc->GetRightTable(), cc->GetRightColumn());
+    if (ls < 0 || rs < 0) return 4;
+    if (ls == rs) {
+      // Same-table comparison — treat as single-table filter
+      // (e.g. s_i_id = s_i_id tautology)
+      return ls;  // 0 or 1
     }
+    // Cross-table
+    if (pred->GetType() == PredicateExprType::COMPARE_EQUAL) return 2;
+    return 3;
   }
 
-  std::cerr << "Warning: Unsupported WHERE clause expression" << std::endl;
-  return false;
+  // InExpression / BetweenExpression — single column
+  if (auto* in_e = dynamic_cast<const InExpression*>(pred)) {
+    bool in_l = left_schema->GetColumnIndex(in_e->GetColumnName()) >= 0;
+    bool in_r = right_schema->GetColumnIndex(in_e->GetColumnName()) >= 0;
+    if (in_l && !in_r) return 0;
+    if (in_r && !in_l) return 1;
+    return 4;
+  }
+  if (auto* bt = dynamic_cast<const BetweenExpression*>(pred)) {
+    bool in_l = left_schema->GetColumnIndex(bt->GetColumnName()) >= 0;
+    bool in_r = right_schema->GetColumnIndex(bt->GetColumnName()) >= 0;
+    if (in_l && !in_r) return 0;
+    if (in_r && !in_l) return 1;
+    return 4;
+  }
+
+  // Everything else (OR, NOT, complex) → residual
+  return 4;
 }
 
-bool StatementTranslator::ExtractKeyValues(const hsql::Expr* expr, std::vector<type::Value>& key_values) {
-  if (!expr) return false;
+void StatementTranslator::DecomposeJoinPredicate(
+    const planner::PredicateExpression* predicate,
+    const catalog::TableSchema* left_schema,
+    const catalog::TableSchema* right_schema,
+    const std::string& left_table,
+    const std::string& right_table,
+    std::vector<std::unique_ptr<planner::PredicateExpression>>& left_parts,
+    std::vector<std::unique_ptr<planner::PredicateExpression>>& right_parts,
+    std::vector<planner::JoinKeyPair>& join_keys,
+    std::vector<std::unique_ptr<planner::PredicateExpression>>& residual_parts) {
+  using namespace planner;
 
-  // Handle AND expressions - recursively extract from both sides
-  if (expr->type == hsql::kExprOperator && expr->opType == hsql::kOpAnd) {
-    if (expr->expr && !ExtractKeyValues(expr->expr, key_values)) {
-      return false;
+  if (!predicate) return;
+
+  // If this is a top-level AND, recurse into both branches
+  if (auto* bin = dynamic_cast<const BinaryLogicalExpression*>(predicate)) {
+    if (predicate->GetType() == PredicateExprType::LOGICAL_AND) {
+      DecomposeJoinPredicate(bin->GetLeft(), left_schema, right_schema,
+                             left_table, right_table,
+                             left_parts, right_parts, join_keys, residual_parts);
+      DecomposeJoinPredicate(bin->GetRight(), left_schema, right_schema,
+                             left_table, right_table,
+                             left_parts, right_parts, join_keys, residual_parts);
+      return;
     }
-    if (expr->expr2 && !ExtractKeyValues(expr->expr2, key_values)) {
-      return false;
-    }
-    return true;
   }
 
-  // Handle simple equality: col = value
-  if (expr->type == hsql::kExprOperator && expr->opType == hsql::kOpEquals) {
-    if (expr->expr && expr->expr->type == hsql::kExprColumnRef && expr->expr2) {
-      key_values.push_back(ExprToValue(expr->expr2));
-      return true;
+  // Leaf-level predicate — classify and place in the right bucket
+  int cls = ClassifyPredicate(predicate, left_schema, right_schema,
+                              left_table, right_table);
+  switch (cls) {
+    case 0:  // left-only
+      left_parts.push_back(predicate->Clone());
+      break;
+    case 1:  // right-only
+      right_parts.push_back(predicate->Clone());
+      break;
+    case 2: { // cross-table equality → hash-join key
+      auto* cc = dynamic_cast<const ColumnComparisonExpression*>(predicate);
+      if (cc) {
+        // Determine which column is left, which is right
+        auto side = [&](const std::string& tbl, const std::string& col) -> int {
+          if (!tbl.empty()) return (tbl == left_table) ? 0 : 1;
+          return (left_schema->GetColumnIndex(col) >= 0) ? 0 : 1;
+        };
+        int ls = side(cc->GetLeftTable(), cc->GetLeftColumn());
+        JoinKeyPair kp;
+        if (ls == 0) {
+          kp.left_column = cc->GetLeftColumn();
+          kp.right_column = cc->GetRightColumn();
+        } else {
+          kp.left_column = cc->GetRightColumn();
+          kp.right_column = cc->GetLeftColumn();
+        }
+        join_keys.push_back(std::move(kp));
+      } else {
+        residual_parts.push_back(predicate->Clone());
+      }
+      break;
     }
+    case 3:  // cross-table non-equality
+    case 4:  // unknown / OR / complex
+    default:
+      residual_parts.push_back(predicate->Clone());
+      break;
   }
-
-  std::cerr << "Warning: Unsupported WHERE clause expression" << std::endl;
-  return false;
 }
 
-// New function for composite primary keys - extracts column name-value pairs
-bool StatementTranslator::ExtractKeyColumnValues(const hsql::Expr* expr, 
-                                                  std::map<std::string, type::Value>& key_map) {
-  if (!expr) return false;
-
-  // Handle AND expressions - recursively extract from both sides
-  if (expr->type == hsql::kExprOperator && expr->opType == hsql::kOpAnd) {
-    if (expr->expr && !ExtractKeyColumnValues(expr->expr, key_map)) {
-      return false;
-    }
-    if (expr->expr2 && !ExtractKeyColumnValues(expr->expr2, key_map)) {
-      return false;
-    }
-    return true;
+std::unique_ptr<planner::PredicateExpression> StatementTranslator::CombineWithAnd(
+    std::vector<std::unique_ptr<planner::PredicateExpression>>& parts) {
+  if (parts.empty()) return nullptr;
+  auto result = std::move(parts[0]);
+  for (size_t i = 1; i < parts.size(); ++i) {
+    result = std::make_unique<planner::BinaryLogicalExpression>(
+        planner::PredicateExprType::LOGICAL_AND,
+        std::move(result), std::move(parts[i]));
   }
-
-  // Handle simple equality: col = value
-  if (expr->type == hsql::kExprOperator && expr->opType == hsql::kOpEquals) {
-    if (expr->expr && expr->expr->type == hsql::kExprColumnRef && expr->expr2) {
-      // Extract column name
-      std::string col_name = expr->expr->name ? expr->expr->name : "";
-      if (col_name.empty()) {
-        std::cerr << "Error: Column name is empty in WHERE clause" << std::endl;
-        return false;
-      }
-      
-      // Extract value
-      type::Value value = ExprToValue(expr->expr2);
-      
-      // Store in map
-      key_map[col_name] = value;
-      return true;
-    }
-  }
-
-  std::cerr << "Warning: Unsupported WHERE clause expression in ExtractKeyColumnValues" << std::endl;
-  return false;
+  return result;
 }
 
 }  // namespace parser

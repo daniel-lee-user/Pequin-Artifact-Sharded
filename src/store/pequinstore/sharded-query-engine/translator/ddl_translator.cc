@@ -3,6 +3,7 @@
 #include "../planner/create_index_plan.h"
 #include "../planner/drop_plan.h"
 #include "../catalog/table_schema.h"
+#include "lib/message.h"
 #include <iostream>
 
 namespace sharddb {
@@ -109,14 +110,14 @@ std::unique_ptr<planner::AbstractPlan> StatementTranslator::TranslateDrop(const 
 
   // Only support DROP TABLE for now
   if (stmt->type != hsql::kDropTable) {
-    std::cerr << "Error: Only DROP TABLE is supported" << std::endl;
+    Warning("Error: Only DROP TABLE is supported");
     return nullptr;
   }
 
   // Get table name
   std::string table_name = stmt->name ? stmt->name : "";
   if (table_name.empty()) {
-    std::cerr << "Error: DROP statement has no table name" << std::endl;
+    Warning("Error: DROP statement has no table name");
     return nullptr;
   }
 

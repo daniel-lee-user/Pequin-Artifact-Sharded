@@ -35,8 +35,7 @@ ExecutionResult CreateIndexExecutor::Execute(const QueryContext& context) {
     return ExecutionResult::Error(
         Status::ExecutionError("Index '" + index_name + "' already exists or creation failed"));
   }
-
-  std::cout << "Index '" << index_name << "' created successfully on table '" << table_name << "'." << std::endl;
+  Warning("index %s created successfully on table %s", index_name.c_str(), table_name.c_str());
   return ExecutionResult::Success(0);
 }
 

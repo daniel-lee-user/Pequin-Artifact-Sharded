@@ -2,12 +2,366 @@
 #include "predicate_evaluator.h"
 #include "seq_scan_executor.h"
 #include "index_scan_executor.h"
+#include "hash_join_executor.h"
+#include "merge_join_executor.h"
+#include "nested_loop_join_executor.h"
+#include "join_predicate_util.h"
+#include "scan_result_materializer.h"
 #include "../type/value_factory.h"
+#include "../planner/index_scan_plan.h"
+#include "../planner/seq_scan_plan.h"
+#include "../storage/table/row_key_utils.h"
+#include "../../../common/table_kv_encoder.h"
+#include <atomic>
+#include <chrono>
+#include <cstdlib>
 #include <iostream>
+#include <algorithm>
+#include <sstream>
+#include <unordered_map>
+#include <unordered_set>
 
 namespace sharddb {
 namespace executor {
 
+namespace {
+
+const char* JoinAlgoName(planner::JoinAlgorithm algo) {
+  switch (algo) {
+    case planner::JoinAlgorithm::AUTO:
+      return "AUTO";
+    case planner::JoinAlgorithm::NESTED_LOOP:
+      return "NESTED_LOOP";
+    case planner::JoinAlgorithm::MERGE:
+      return "MERGE";
+    case planner::JoinAlgorithm::HASH:
+      return "HASH";
+    default:
+      return "UNKNOWN";
+  }
+}
+
+std::string DescribeJoinPlan(const planner::JoinPlan* plan) {
+  std::ostringstream os;
+  os << "JOIN " << plan->GetTable1() << " x " << plan->GetTable2();
+
+  const auto& join_keys = plan->GetJoinKeys();
+  if (!join_keys.empty()) {
+    os << " keys=[";
+    for (size_t i = 0; i < join_keys.size(); ++i) {
+      if (i > 0) os << ", ";
+      os << join_keys[i].left_column << "=" << join_keys[i].right_column;
+    }
+    os << "]";
+  }
+
+  if (const auto* p = plan->GetPredicate()) {
+    os << " on={" << p->ToString() << "}";
+  }
+  if (const auto* p = plan->GetWherePredicate()) {
+    os << " where={" << p->ToString() << "}";
+  }
+  if (const auto* p = plan->GetLeftFilterPredicate()) {
+    os << " left_filter={" << p->ToString() << "}";
+  }
+  if (const auto* p = plan->GetRightFilterPredicate()) {
+    os << " right_filter={" << p->ToString() << "}";
+  }
+
+  return os.str();
+}
+
+std::string TruncateForLog(const std::string& s, size_t max_len = 900) {
+  if (s.size() <= max_len) return s;
+  return s.substr(0, max_len) + " ...";
+}
+
+std::unique_ptr<planner::PredicateExpression> AndPredicate(
+    std::unique_ptr<planner::PredicateExpression> lhs,
+    std::unique_ptr<planner::PredicateExpression> rhs) {
+  if (!lhs) return rhs;
+  if (!rhs) return lhs;
+  return std::make_unique<planner::BinaryLogicalExpression>(
+      planner::PredicateExprType::LOGICAL_AND, std::move(lhs), std::move(rhs));
+}
+
+std::unique_ptr<planner::PredicateExpression> BuildRuntimeRangePredicate(
+    const std::vector<JoinRowData>& left_rows,
+    const catalog::TableSchema* left_schema,
+    const std::vector<planner::JoinKeyPair>& join_keys) {
+  std::unique_ptr<planner::PredicateExpression> out;
+  if (!left_schema || left_rows.empty()) return out;
+
+  for (const auto& kp : join_keys) {
+    int left_idx = left_schema->GetColumnIndex(kp.left_column);
+    if (left_idx < 0) continue;
+
+    bool initialized = false;
+    type::Value min_v;
+    type::Value max_v;
+    for (const auto& r : left_rows) {
+      const type::Value& v = r.row_ptr->GetValue(static_cast<uint32_t>(left_idx));
+      if (!initialized) {
+        min_v = v.Copy();
+        max_v = v.Copy();
+        initialized = true;
+      } else {
+        if (v.CompareLessThan(min_v) == CmpBool::CmpTrue) min_v = v.Copy();
+        if (v.CompareGreaterThan(max_v) == CmpBool::CmpTrue) max_v = v.Copy();
+      }
+    }
+
+    if (!initialized) continue;
+
+    auto ge = std::make_unique<planner::ComparisonExpression>(
+        planner::PredicateExprType::COMPARE_GREATER_THAN_OR_EQUAL,
+        kp.right_column, min_v.Copy());
+    auto le = std::make_unique<planner::ComparisonExpression>(
+        planner::PredicateExprType::COMPARE_LESS_THAN_OR_EQUAL,
+        kp.right_column, max_v.Copy());
+
+    Debug("Join runtime pushdown: right key %s bounded to [%s, %s] from left rows",
+            kp.right_column.c_str(), min_v.ToString().c_str(), max_v.ToString().c_str());
+    out = AndPredicate(std::move(out), AndPredicate(std::move(ge), std::move(le)));
+  }
+
+  return out;
+}
+
+void CollectEqualityConstants(const planner::PredicateExpression* pred,
+                             std::unordered_map<std::string, type::Value>& out) {
+  if (!pred) return;
+
+  if (pred->GetType() == planner::PredicateExprType::LOGICAL_AND) {
+    auto* b = static_cast<const planner::BinaryLogicalExpression*>(pred);
+    CollectEqualityConstants(b->GetLeft(), out);
+    CollectEqualityConstants(b->GetRight(), out);
+    return;
+  }
+
+  if (pred->GetType() != planner::PredicateExprType::COMPARE_EQUAL) {
+    return;
+  }
+
+  auto* c = dynamic_cast<const planner::ComparisonExpression*>(pred);
+  if (!c) return;
+  if (c->GetColumnName().empty()) return;
+  out[c->GetColumnName()] = c->GetValue().Copy();
+}
+
+int PredicateSelectivityScore(const planner::PredicateExpression* p) {
+  if (!p) return 0;
+  using ET = planner::PredicateExprType;
+  switch (p->GetType()) {
+    case ET::COMPARE_EQUAL:
+      return 4;
+    case ET::COMPARE_GREATER_THAN:
+    case ET::COMPARE_GREATER_THAN_OR_EQUAL:
+    case ET::COMPARE_LESS_THAN:
+    case ET::COMPARE_LESS_THAN_OR_EQUAL:
+      return 2;
+    case ET::LOGICAL_AND: {
+      auto* b = static_cast<const planner::BinaryLogicalExpression*>(p);
+      return PredicateSelectivityScore(b->GetLeft()) + PredicateSelectivityScore(b->GetRight());
+    }
+    case ET::LOGICAL_OR: {
+      auto* b = static_cast<const planner::BinaryLogicalExpression*>(p);
+      return std::min(PredicateSelectivityScore(b->GetLeft()), PredicateSelectivityScore(b->GetRight()));
+    }
+    default:
+      return 1;
+  }
+}
+
+int SideScanScore(const planner::AbstractPlan* child,
+                 const planner::PredicateExpression* filter) {
+  int score = PredicateSelectivityScore(filter);
+  if (!child) return score;
+  if (child->GetType() == planner::PlanType::IndexScan) score += 8;
+  else if (child->GetType() == planner::PlanType::SeqScan) score += 1;
+  return score;
+}
+
+bool ProbeInnerByOuterRows(
+  const QueryContext& context,
+    const std::vector<JoinRowData>& outer_rows,
+    bool outer_is_left,
+    const catalog::TableSchema* left_schema,
+    const catalog::TableSchema* right_schema,
+    catalog::TableEntry* left_entry,
+    catalog::TableEntry* right_entry,
+    const planner::PredicateExpression* inner_filter,
+    const std::vector<planner::JoinKeyPair>& join_keys,
+    const VersionId& version_id,
+    bool include_purged,
+    std::vector<JoinRowData>& out_inner_rows) {
+  if (outer_rows.empty()) return false;
+
+  auto* inner_entry = outer_is_left ? right_entry : left_entry;
+  auto* inner_schema = outer_is_left ? right_schema : left_schema;
+  auto* inner_table = inner_entry->GetTable();
+  if (!inner_entry || !inner_schema || !inner_table) return false;
+
+  std::unordered_map<std::string, type::Value> inner_eq_consts;
+  CollectEqualityConstants(inner_filter, inner_eq_consts);
+
+  const auto& inner_pk_cols = inner_entry->GetPrimaryKeyColumns();
+  if (inner_pk_cols.empty()) return false;
+  std::string pk_index_name = inner_entry->GetName() + "_pk";
+  auto* pk_index = inner_entry->GetIndex(pk_index_name);
+  if (!pk_index) return false;
+
+  std::unordered_set<std::string> seen;
+  size_t probe_count = 0;
+  size_t hit_count = 0;
+  auto* query_read_set_mgr = context.GetMutableQueryReadSetMgr();
+
+  auto track_probe_row = [&](const std::string& pk,
+                             const std::shared_ptr<const storage::Row>& row) {
+    if (!row) return;
+    const Timestamp& row_time = row->GetVersionTimestamp();
+
+    if (query_read_set_mgr) {
+      std::vector<std::string> pk_strs;
+      pk_strs.reserve(inner_pk_cols.size());
+      for (uint32_t col : inner_pk_cols) {
+        pk_strs.push_back(row->GetValue(col).ToString());
+      }
+      std::string encoded = EncodeTableRow(inner_entry->GetName(), pk_strs);
+      query_read_set_mgr->AddToReadSet(std::move(encoded), row_time);
+      if (!row->IsCommitted() && !row->GetTxnDigest().empty()) {
+        query_read_set_mgr->AddToDepSet(row->GetTxnDigest(), row_time);
+      }
+    }
+
+    if (context.CollectSnapshotSources() && context.HasSnapshotMgr() && !row->GetTxnDigest().empty()) {
+      context.AddSnapshotEvidence(inner_table, pk, row->GetTxnDigest(), row_time, row->IsCommitted());
+    }
+  };
+
+  for (const auto& outer : outer_rows) {
+    std::vector<type::Value> prefix_vals;
+    prefix_vals.reserve(inner_pk_cols.size());
+
+    for (uint32_t pk_col : inner_pk_cols) {
+      const std::string& inner_col_name = inner_schema->GetColumns()[pk_col].name;
+      bool bound = false;
+      type::Value bound_val;
+
+      for (const auto& kp : join_keys) {
+        if (outer_is_left) {
+          if (kp.right_column == inner_col_name) {
+            int out_idx = left_schema->GetColumnIndex(kp.left_column);
+            if (out_idx >= 0) {
+              bound = true;
+              bound_val = outer.row_ptr->GetValue(static_cast<uint32_t>(out_idx)).Copy();
+              break;
+            }
+          }
+        } else {
+          if (kp.left_column == inner_col_name) {
+            int out_idx = right_schema->GetColumnIndex(kp.right_column);
+            if (out_idx >= 0) {
+              bound = true;
+              bound_val = outer.row_ptr->GetValue(static_cast<uint32_t>(out_idx)).Copy();
+              break;
+            }
+          }
+        }
+      }
+
+      if (!bound) {
+        auto ce = inner_eq_consts.find(inner_col_name);
+        if (ce != inner_eq_consts.end()) {
+          bound = true;
+          bound_val = ce->second.Copy();
+        }
+      }
+
+      if (!bound) break;
+      prefix_vals.push_back(bound_val.Copy());
+    }
+
+    if (prefix_vals.empty()) {
+      return false;
+    }
+
+    probe_count++;
+    if (prefix_vals.size() == inner_pk_cols.size()) {
+      std::string key;
+      for (const auto& v : prefix_vals) {
+        storage::EncodeValueToKey(v, key);
+      }
+      auto row = inner_table->LookupByKey(key, version_id, include_purged);
+      if (!row || row->IsDeleted()) continue;
+      if (inner_filter && !PredicateEvaluator::Evaluate(row.get(), inner_schema, inner_filter)) {
+        continue;
+      }
+      if (seen.insert(key).second) {
+        track_probe_row(key, row);
+        out_inner_rows.push_back({key, row.get(), row});
+      }
+      hit_count++;
+    } else {
+      auto entries = pk_index->PrefixScan(prefix_vals, version_id);
+      for (const auto& e : entries) {
+        if (e.deleted) continue;
+        auto row = inner_table->LookupByKey(e.primary_key, version_id, include_purged);
+        if (!row || row->IsDeleted()) continue;
+        if (inner_filter && !PredicateEvaluator::Evaluate(row.get(), inner_schema, inner_filter)) {
+          continue;
+        }
+        if (seen.insert(e.primary_key).second) {
+          track_probe_row(e.primary_key, row);
+          out_inner_rows.push_back({e.primary_key, row.get(), row});
+        }
+        hit_count++;
+      }
+    }
+  }
+
+  Debug("Join probe path (%s outer): outer_rows=%zu probes=%zu hits=%zu unique_inner=%zu",
+          outer_is_left ? "left" : "right",
+          outer_rows.size(), probe_count, hit_count, out_inner_rows.size());
+  return true;
+}
+
+}  // namespace
+
+// ====================================================================
+// ChooseAlgorithm — select the physical join strategy
+// ====================================================================
+planner::JoinAlgorithm JoinExecutor::ChooseAlgorithm(
+    const std::vector<JoinRowData>& left_rows,
+    const std::vector<JoinRowData>& right_rows,
+    planner::JoinType join_type,
+    const std::vector<planner::JoinKeyPair>& join_keys,
+    planner::JoinAlgorithm hint) const {
+
+  // Honour explicit hint when possible
+  if (hint != planner::JoinAlgorithm::AUTO) return hint;
+
+  // Hash join requires equality keys and INNER join
+  bool can_hash = !join_keys.empty() && join_type == planner::JoinType::INNER;
+
+  // Small datasets: nested loop is fine (threshold: 100 rows on smaller side)
+  size_t smaller = std::min(left_rows.size(), right_rows.size());
+  if (smaller <= 100) {
+    return planner::JoinAlgorithm::NESTED_LOOP;
+  }
+
+  // For INNER with equality keys, hash join is usually best
+  if (can_hash) {
+    return planner::JoinAlgorithm::HASH;
+  }
+
+  // For non-INNER joins or no equality keys, nested loop
+  return planner::JoinAlgorithm::NESTED_LOOP;
+}
+
+// ====================================================================
+// Execute — main entry point
+// ====================================================================
 ExecutionResult JoinExecutor::Execute(const QueryContext& context) {
   if (!plan_ || !catalog_) {
     return ExecutionResult::Error(Status::ExecutionError("Invalid plan or catalog"));
@@ -15,393 +369,372 @@ ExecutionResult JoinExecutor::Execute(const QueryContext& context) {
 
   const std::string& table_name_1 = plan_->GetTable1();
   const std::string& table_name_2 = plan_->GetTable2();
-  
-  // Get the tables
+
   auto* table_entry_1 = catalog_->GetTable(table_name_1);
-  if (!table_entry_1) {
-    return ExecutionResult::Error(Status::TableNotFound(table_name_1));
-  }
-  
+  if (!table_entry_1) return ExecutionResult::Error(Status::TableNotFound(table_name_1));
   auto* table_entry_2 = catalog_->GetTable(table_name_2);
-  if (!table_entry_2) {
-    return ExecutionResult::Error(Status::TableNotFound(table_name_2));
-  }
+  if (!table_entry_2) return ExecutionResult::Error(Status::TableNotFound(table_name_2));
 
   const auto* schema_1 = table_entry_1->GetSchema();
   const auto* schema_2 = table_entry_2->GetSchema();
   storage::Table* table_1 = table_entry_1->GetTable();
   storage::Table* table_2 = table_entry_2->GetTable();
-  
-  // Create join metadata
+
   auto join_metadata = std::make_shared<JoinMetadata>();
-  join_metadata->include_purged = context.IsUndoDelete();  // Propagate purge mode
+  bool include_purged = context.IsUndoDelete();
+  join_metadata->include_purged = include_purged;
   join_metadata->AddTable(table_1, schema_1, table_name_1);
   join_metadata->AddTable(table_2, schema_2, table_name_2);
-  
+
   const auto& version_id = context.GetVersionId();
-  std::vector<JoinTuple> join_tuples;
   planner::JoinType join_type = plan_->GetJoinType();
-  
-  // Get the join predicate
-  const planner::PredicateExpression* join_predicate = plan_->GetPredicate();
-  
-  // Collect all rows from both tables using ForEachRow
-  // We need to materialize rows into vectors since we can't iterate multiple times
-  struct RowData {
-    std::string primary_key;
-    const storage::Row* row_ptr;
-  };
-  
-  std::vector<RowData> left_rows;
-  std::vector<RowData> right_rows;
-  
-  // Collect left table rows (include purged if in purge mode)
-  bool include_purged = context.IsUndoDelete();
-  table_1->ForEachRow(version_id, [&](const std::string& key, const storage::Row* row) {
-    left_rows.push_back({key, row});
-  }, include_purged);
-  
-  // Collect right table rows (include purged if in purge mode)
-  table_2->ForEachRow(version_id, [&](const std::string& key, const storage::Row* row) {
-    right_rows.push_back({key, row});
-  }, include_purged);
-  
-  // Perform join based on join type
-  if (join_type == planner::JoinType::INNER) {
-    for (const auto& left_data : left_rows) {
-      for (const auto& right_data : right_rows) {
-        // Evaluate the join predicate
-        if (EvaluateJoinPredicate(left_data.row_ptr, right_data.row_ptr, schema_1, schema_2, 
-                                  table_name_1, table_name_2, join_predicate)) {
-          join_tuples.emplace_back(left_data.primary_key, right_data.primary_key);
-        }
-      }
-    }
-  } else if (join_type == planner::JoinType::LEFT) {
-    for (const auto& left_data : left_rows) {
-      bool matched = false;
-      
-      for (const auto& right_data : right_rows) {
-        // Evaluate the join predicate
-        if (EvaluateJoinPredicate(left_data.row_ptr, right_data.row_ptr, schema_1, schema_2,
-                                  table_name_1, table_name_2, join_predicate)) {
-          matched = true;
-          join_tuples.emplace_back(left_data.primary_key, right_data.primary_key);
-        }
-      }
-      
-      if (!matched) {
-        JoinTuple tuple;
-        tuple.primary_keys.push_back(left_data.primary_key);
-        tuple.primary_keys.push_back("");  // NULL for right table
-        join_tuples.push_back(std::move(tuple));
-      }
-    }
-  } else if (join_type == planner::JoinType::RIGHT) {
-    std::set<std::string> matched_right_keys;
-    
-    for (const auto& left_data : left_rows) {
-      for (const auto& right_data : right_rows) {
-        // Evaluate the join predicate
-        if (EvaluateJoinPredicate(left_data.row_ptr, right_data.row_ptr, schema_1, schema_2,
-                                  table_name_1, table_name_2, join_predicate)) {
-          matched_right_keys.insert(right_data.primary_key);
-          join_tuples.emplace_back(left_data.primary_key, right_data.primary_key);
-        }
-      }
-    }
-    
-    // Add unmatched right rows
-    for (const auto& right_data : right_rows) {
-      if (matched_right_keys.find(right_data.primary_key) == matched_right_keys.end()) {
-        JoinTuple tuple;
-        tuple.primary_keys.push_back("");  // NULL for left table
-        tuple.primary_keys.push_back(right_data.primary_key);
-        join_tuples.push_back(std::move(tuple));
-      }
-    }
-  } else if (join_type == planner::JoinType::FULL) {
-    std::set<std::string> matched_left_keys;
-    std::set<std::string> matched_right_keys;
-    
-    for (const auto& left_data : left_rows) {
-      bool found_match = false;
-      
-      for (const auto& right_data : right_rows) {
-        // Evaluate the join predicate
-        if (EvaluateJoinPredicate(left_data.row_ptr, right_data.row_ptr, schema_1, schema_2,
-                                  table_name_1, table_name_2, join_predicate)) {
-          found_match = true;
-          matched_left_keys.insert(left_data.primary_key);
-          matched_right_keys.insert(right_data.primary_key);
-          join_tuples.emplace_back(left_data.primary_key, right_data.primary_key);
-        }
-      }
-      
-      if (!found_match) {
-        JoinTuple tuple;
-        tuple.primary_keys.push_back(left_data.primary_key);
-        tuple.primary_keys.push_back("");  // NULL for right table
-        join_tuples.push_back(std::move(tuple));
-      }
-    }
-    
-    // Add unmatched right rows
-    for (const auto& right_data : right_rows) {
-      if (matched_right_keys.find(right_data.primary_key) == matched_right_keys.end()) {
-        JoinTuple tuple;
-        tuple.primary_keys.push_back("");  // NULL for left table
-        tuple.primary_keys.push_back(right_data.primary_key);
-        join_tuples.push_back(std::move(tuple));
-      }
-    }
-  }
+  const auto& join_keys = plan_->GetJoinKeys();
 
-  // Apply WHERE clause filtering if present
-  const planner::PredicateExpression* where_predicate = plan_->GetWherePredicate();
-  if (where_predicate) {
-    std::vector<JoinTuple> filtered_tuples;
-    for (const auto& tuple : join_tuples) {
-      // Get the rows for this tuple
-      const storage::Row* left_row = nullptr;
-      const storage::Row* right_row = nullptr;
-      
-      if (tuple.primary_keys.size() >= 1 && !tuple.primary_keys[0].empty()) {
-        left_row = table_1->LookupByKey(tuple.primary_keys[0], version_id, include_purged);
-      }
-      if (tuple.primary_keys.size() >= 2 && !tuple.primary_keys[1].empty()) {
-        right_row = table_2->LookupByKey(tuple.primary_keys[1], version_id, include_purged);
-      }
-      
-      // Evaluate WHERE predicate on the joined row
-      // Note: For rows that are NULL (outer joins), we skip them or handle appropriately
-      bool passes_where = false;
-      if (left_row || right_row) {
-        // We need to evaluate the WHERE predicate which can reference columns from either table
-        passes_where = EvaluateJoinPredicate(left_row, right_row, schema_1, schema_2,
-                                             table_name_1, table_name_2, where_predicate);
-      }
-      
-      if (passes_where) {
-        filtered_tuples.push_back(tuple);
-      }
-    }
-    join_tuples = std::move(filtered_tuples);
-  }
+  // ------------------------------------------------------------------
+  // Step 1: Collect rows — execute child plans then materialise, or
+  //         fall back to direct table walk with inline filter.
+  // ------------------------------------------------------------------
+  std::vector<JoinRowData> left_rows, right_rows;
 
-  // Build column names
-  std::vector<std::string> column_names;
-  const auto& cols1 = schema_1->GetColumns();
-  const auto& cols2 = schema_2->GetColumns();
-  column_names.reserve(cols1.size() + cols2.size());  // OPTIMIZATION: Reserve capacity
-  for (const auto& col : cols1) {
-    column_names.push_back(table_name_1 + "." + col.name);
-  }
-  for (const auto& col : cols2) {
-    column_names.push_back(table_name_2 + "." + col.name);
-  }
-  
-  // Return join tuples (zero-copy!)
-  return ExecutionResult::SelectSuccessFromJoin(
-      std::move(join_tuples),
-      std::move(join_metadata),
-      std::move(column_names),
-      version_id,
-      context.IsUndoDelete());
-}
-
-std::unique_ptr<AbstractExecutor> JoinExecutor::CreateChildExecutor(const planner::AbstractPlan* child_plan) {
-  if (!child_plan) return nullptr;
-
-  switch (child_plan->GetType()) {
-    case planner::PlanType::SeqScan: {
-      const auto* seq_scan_plan = static_cast<const planner::SeqScanPlan*>(child_plan);
-      return std::make_unique<SeqScanExecutor>(seq_scan_plan, catalog_);
-    }
-    case planner::PlanType::IndexScan: {
-      const auto* index_scan_plan = static_cast<const planner::IndexScanPlan*>(child_plan);
-      return std::make_unique<IndexScanExecutor>(index_scan_plan, catalog_);
-    }
-    case planner::PlanType::Join: {
-      const auto* join_plan = static_cast<const planner::JoinPlan*>(child_plan);
-      return std::make_unique<JoinExecutor>(join_plan, catalog_);
-    }
-    default:
-      std::cerr << "Unsupported child plan type in JOIN" << std::endl;
-      return nullptr;
-  }
-}
-
-bool JoinExecutor::EvaluateJoinPredicate(
-    const storage::Row* left_row,
-    const storage::Row* right_row,
-    const catalog::TableSchema* left_schema,
-    const catalog::TableSchema* right_schema,
-    const std::string& left_table_name,
-    const std::string& right_table_name,
-    const planner::PredicateExpression* predicate) {
-  
-  if (!predicate) return true;  // No predicate means match all
-  
-  using namespace planner;
-  
-  // Handle ColumnComparisonExpression (cross-table comparison)
-  // This is the only case we can't delegate to PredicateEvaluator since it involves two rows
-  if (auto* col_comp = dynamic_cast<const ColumnComparisonExpression*>(predicate)) {
-    // Determine which row corresponds to which column
-    const storage::Row* left_pred_row = nullptr;
-    const storage::Row* right_pred_row = nullptr;
-    const catalog::TableSchema* left_pred_schema = nullptr;
-    const catalog::TableSchema* right_pred_schema = nullptr;
-    
-    // Match predicate tables to actual tables
-    if (col_comp->GetLeftTable() == left_table_name) {
-      left_pred_row = left_row;
-      left_pred_schema = left_schema;
-    } else if (col_comp->GetLeftTable() == right_table_name) {
-      left_pred_row = right_row;
-      left_pred_schema = right_schema;
-    }
-    
-    if (col_comp->GetRightTable() == left_table_name) {
-      right_pred_row = left_row;
-      right_pred_schema = left_schema;
-    } else if (col_comp->GetRightTable() == right_table_name) {
-      right_pred_row = right_row;
-      right_pred_schema = right_schema;
-    }
-    
-    if (!left_pred_row || !right_pred_row || !left_pred_schema || !right_pred_schema) {
-      std::cerr << "Warning: Could not resolve table names in join predicate" << std::endl;
-      return false;
-    }
-    
-    // Get column indices
-    int left_col_idx = left_pred_schema->GetColumnIndex(col_comp->GetLeftColumn());
-    int right_col_idx = right_pred_schema->GetColumnIndex(col_comp->GetRightColumn());
-    
-    if (left_col_idx < 0 || right_col_idx < 0) {
-      std::cerr << "Warning: Column not found in join predicate" << std::endl;
-      return false;
-    }
-    
-    const auto& left_val = left_pred_row->GetValue(left_col_idx);
-    const auto& right_val = right_pred_row->GetValue(right_col_idx);
-    
-    // Evaluate comparison using the same logic as Value comparisons
-    switch (predicate->GetType()) {
-      case PredicateExprType::COMPARE_EQUAL:
-        return left_val.CompareEquals(right_val) == CmpBool::CmpTrue;
-      case PredicateExprType::COMPARE_NOT_EQUAL:
-        return left_val.CompareNotEquals(right_val) == CmpBool::CmpTrue;
-      case PredicateExprType::COMPARE_LESS_THAN:
-        return left_val.CompareLessThan(right_val) == CmpBool::CmpTrue;
-      case PredicateExprType::COMPARE_LESS_THAN_OR_EQUAL:
-        return left_val.CompareLessThanEquals(right_val) == CmpBool::CmpTrue;
-      case PredicateExprType::COMPARE_GREATER_THAN:
-        return left_val.CompareGreaterThan(right_val) == CmpBool::CmpTrue;
-      case PredicateExprType::COMPARE_GREATER_THAN_OR_EQUAL:
-        return left_val.CompareGreaterThanEquals(right_val) == CmpBool::CmpTrue;
-      default:
-        return false;
-    }
-  }
-  
-  // Handle ComparisonExpression (single-table comparison with constant)
-  // Delegate to PredicateEvaluator after determining which table it applies to
-  if (auto* comp = dynamic_cast<const ComparisonExpression*>(predicate)) {
-    const storage::Row* target_row = nullptr;
-    const catalog::TableSchema* target_schema = nullptr;
-    
-    // Determine which table this predicate applies to
-    const std::string& pred_table = comp->GetTableName();
-    if (pred_table.empty()) {
-      // No table qualifier - try to find column in either schema
-      int col_idx = left_schema->GetColumnIndex(comp->GetColumnName());
-      if (col_idx >= 0) {
-        target_row = left_row;
-        target_schema = left_schema;
-      } else {
-        col_idx = right_schema->GetColumnIndex(comp->GetColumnName());
-        if (col_idx >= 0) {
-          target_row = right_row;
-          target_schema = right_schema;
+  auto scan_left_plain = [&]() {
+    if (plan_->HasLeftChildPlan()) {
+      auto child_exec = CreateChildExecutor(plan_->GetLeftChildPlan());
+      if (child_exec) {
+        Debug("Executing left child");
+        auto result = child_exec->Execute(context);
+        if (result.IsSuccess()) {
+          ScanResultMaterializer::Materialize(result, table_entry_1, left_rows);
+        } else {
+          Panic("Left child execution failed with error %s", result.status.ToString().c_str());
         }
       }
     } else {
-      // Table qualifier specified
-      if (pred_table == left_table_name) {
-        target_row = left_row;
-        target_schema = left_schema;
-      } else if (pred_table == right_table_name) {
-        target_row = right_row;
-        target_schema = right_schema;
+      ScanResultMaterializer::MaterializeFromTable(
+          table_1, schema_1, version_id, include_purged,
+          plan_->GetLeftFilterPredicate(), left_rows);
+    }
+  };
+
+  auto scan_right_plain = [&]() {
+    if (plan_->HasRightChildPlan()) {
+      auto child_exec = CreateChildExecutor(plan_->GetRightChildPlan());
+      if (child_exec) {
+        Debug("Executing right child plan");
+        auto result = child_exec->Execute(context);
+        if (result.IsSuccess()) {
+          ScanResultMaterializer::Materialize(result, table_entry_2, right_rows);
+        } else {
+          Panic("Right child execution failed with error %s", result.status.ToString().c_str());
+        }
       }
+    } else {
+      ScanResultMaterializer::MaterializeFromTable(
+          table_2, schema_2, version_id, include_purged,
+          plan_->GetRightFilterPredicate(), right_rows);
     }
-    
-    if (!target_row || !target_schema) {
-      return false;
-    }
-    
-    // Delegate to PredicateEvaluator for all single-table predicates
-    return PredicateEvaluator::Evaluate(target_row, target_schema, predicate);
+  };
+
+  uint64_t left_probe_nlj_threshold = 256;
+  if (plan_->HasLeftChildPlan() &&
+      plan_->GetLeftChildPlan()->GetType() == planner::PlanType::IndexScan) {
+    auto* lp = static_cast<const planner::IndexScanPlan*>(plan_->GetLeftChildPlan());
+    left_probe_nlj_threshold = lp->GetLeftProbeNljThreshold();
   }
-  
-  // Handle IN and BETWEEN expressions - try both tables and delegate to PredicateEvaluator
-  if (dynamic_cast<const InExpression*>(predicate) || 
-      dynamic_cast<const BetweenExpression*>(predicate)) {
-    // These don't have table qualifiers, so we need to check which schema has the column
-    const std::string* column_name = nullptr;
-    if (auto* in_expr = dynamic_cast<const InExpression*>(predicate)) {
-      column_name = &in_expr->GetColumnName();
-    } else if (auto* between_expr = dynamic_cast<const BetweenExpression*>(predicate)) {
-      column_name = &between_expr->GetColumnName();
+  if (plan_->HasRightChildPlan() &&
+      plan_->GetRightChildPlan()->GetType() == planner::PlanType::IndexScan) {
+    auto* rp = static_cast<const planner::IndexScanPlan*>(plan_->GetRightChildPlan());
+    left_probe_nlj_threshold = rp->GetLeftProbeNljThreshold();
+  }
+
+  int left_score = SideScanScore(plan_->HasLeftChildPlan() ? plan_->GetLeftChildPlan() : nullptr,
+                                 plan_->GetLeftFilterPredicate());
+  int right_score = SideScanScore(plan_->HasRightChildPlan() ? plan_->GetRightChildPlan() : nullptr,
+                                  plan_->GetRightFilterPredicate());
+  bool scan_left_first = (left_score >= right_score);
+  Debug("Join scan-order heuristic: left_score=%d right_score=%d -> first=%s",
+          left_score, right_score, scan_left_first ? "left" : "right");
+
+  bool used_small_left_point_probe = false;
+  if (scan_left_first) {
+    scan_left_plain();
+    if (join_type == planner::JoinType::INNER && !join_keys.empty() &&
+        left_rows.size() > 0 && left_rows.size() <= left_probe_nlj_threshold) {
+      used_small_left_point_probe = ProbeInnerByOuterRows(
+          context,
+          left_rows, true,
+          schema_1, schema_2,
+          table_entry_1, table_entry_2,
+          plan_->GetRightFilterPredicate(),
+          join_keys, version_id, include_purged,
+          right_rows);
     }
-    
-    if (column_name) {
-      int col_idx = left_schema->GetColumnIndex(*column_name);
-      if (col_idx >= 0) {
-        return PredicateEvaluator::Evaluate(left_row, left_schema, predicate);
-      } else {
-        col_idx = right_schema->GetColumnIndex(*column_name);
-        if (col_idx >= 0) {
-          return PredicateEvaluator::Evaluate(right_row, right_schema, predicate);
+  } else {
+    scan_right_plain();
+    if (join_type == planner::JoinType::INNER && !join_keys.empty() &&
+        right_rows.size() > 0 && right_rows.size() <= left_probe_nlj_threshold) {
+      used_small_left_point_probe = ProbeInnerByOuterRows(
+          context,
+          right_rows, false,
+          schema_1, schema_2,
+          table_entry_1, table_entry_2,
+          plan_->GetLeftFilterPredicate(),
+          join_keys, version_id, include_purged,
+          left_rows);
+    }
+  }
+
+  if (!used_small_left_point_probe && scan_left_first && plan_->HasRightChildPlan()) {
+    const planner::AbstractPlan* right_child_plan = plan_->GetRightChildPlan();
+    std::unique_ptr<planner::AbstractPlan> runtime_right_plan;
+
+    if (join_type == planner::JoinType::INNER && !join_keys.empty() && !left_rows.empty()) {
+      auto runtime_range = BuildRuntimeRangePredicate(left_rows, schema_1, join_keys);
+      if (runtime_range) {
+        if (right_child_plan->GetType() == planner::PlanType::IndexScan) {
+          auto* p = static_cast<const planner::IndexScanPlan*>(right_child_plan);
+          auto combined = AndPredicate(
+              p->GetPredicate() ? p->GetPredicate()->Clone() : nullptr,
+              std::move(runtime_range));
+          runtime_right_plan = std::make_unique<planner::IndexScanPlan>(
+              p->GetTableName(),
+              p->GetIndexName(),
+              p->GetProjectionColumns(),
+              std::move(combined),
+              std::vector<std::unique_ptr<planner::AbstractPlan>>{},
+              p->IsSelectAll());
+          right_child_plan = runtime_right_plan.get();
+          Debug("Join runtime pushdown applied to right IndexScan child.");
+        } else if (right_child_plan->GetType() == planner::PlanType::SeqScan) {
+          auto* p = static_cast<const planner::SeqScanPlan*>(right_child_plan);
+          auto combined = AndPredicate(
+              p->GetPredicateExpression() ? p->GetPredicateExpression()->Clone() : nullptr,
+              std::move(runtime_range));
+          std::string pk_index_name = p->GetTableName() + "_pk";
+          if (table_entry_2->GetIndex(pk_index_name) != nullptr) {
+            runtime_right_plan = std::make_unique<planner::IndexScanPlan>(
+                p->GetTableName(),
+                pk_index_name,
+                p->GetProjectionColumns(),
+                std::move(combined),
+                std::vector<std::unique_ptr<planner::AbstractPlan>>{},
+                p->IsSelectAll());
+            right_child_plan = runtime_right_plan.get();
+            Debug("Join runtime pushdown converted right SeqScan -> IndexScan on %s.",
+                    pk_index_name.c_str());
+          } else {
+            runtime_right_plan = std::make_unique<planner::SeqScanPlan>(
+                p->GetTableName(),
+                std::move(combined),
+                p->GetProjectionColumns(),
+                std::vector<std::unique_ptr<planner::AbstractPlan>>{});
+            right_child_plan = runtime_right_plan.get();
+            Debug("Join runtime pushdown applied to right SeqScan child.");
+          }
         }
       }
     }
-    return false;
-  }
-  
-  // Handle logical operators (AND, OR, NOT) - recursively evaluate
-  if (auto* binary_logical = dynamic_cast<const BinaryLogicalExpression*>(predicate)) {
-    bool left_result = EvaluateJoinPredicate(left_row, right_row, left_schema, right_schema,
-                                             left_table_name, right_table_name, binary_logical->GetLeft());
-    
-    // Short-circuit evaluation
-    if (predicate->GetType() == PredicateExprType::LOGICAL_AND && !left_result) {
-      return false;
+
+    auto child_exec = CreateChildExecutor(right_child_plan);
+    if (child_exec) {
+      Debug("Executing right child plan");
+      auto result = child_exec->Execute(context);
+      if (result.IsSuccess()) {
+        ScanResultMaterializer::Materialize(result, table_entry_2, right_rows);
+      } else {
+        Panic("Right child execution failed with error %s", result.status.ToString().c_str());
+      }
     }
-    if (predicate->GetType() == PredicateExprType::LOGICAL_OR && left_result) {
-      return true;
+  } else if (!used_small_left_point_probe && scan_left_first) {
+    scan_right_plain();
+  }
+
+  if (!used_small_left_point_probe && !scan_left_first) {
+    scan_left_plain();
+  }
+
+  if(left_rows.size() == 0 || right_rows.size() == 0) {
+    Debug("Warning: rows size is %lu %lu", left_rows.size(), right_rows.size());
+    // should return empty result right away... unless it's a sharded join with data movement
+    std::vector<std::string> column_names;
+    std::vector<std::string> unqual_column_names;
+    const auto& cols1 = schema_1->GetColumns();
+    const auto& cols2 = schema_2->GetColumns();
+    column_names.reserve(cols1.size() + cols2.size());
+    unqual_column_names.reserve(cols1.size() + cols2.size());
+    for (const auto& col : cols1) {
+      column_names.push_back(table_name_1 + "." + col.name);
+      unqual_column_names.push_back(col.name);
     }
-    
-    bool right_result = EvaluateJoinPredicate(left_row, right_row, left_schema, right_schema,
-                                              left_table_name, right_table_name, binary_logical->GetRight());
-    
-    if (predicate->GetType() == PredicateExprType::LOGICAL_AND) {
-      return left_result && right_result;
-    } else if (predicate->GetType() == PredicateExprType::LOGICAL_OR) {
-      return left_result || right_result;
+    for (const auto& col : cols2) {
+      column_names.push_back(table_name_2 + "." + col.name);
+      unqual_column_names.push_back(col.name);
+    }
+    return ExecutionResult::SelectSuccessFromJoin({}, nullptr, std::move(column_names), std::move(unqual_column_names), version_id, context.IsUndoDelete());
+  }
+
+  // ------------------------------------------------------------------
+  // Step 2: Determine join predicate components
+  // ------------------------------------------------------------------
+  const planner::PredicateExpression* residual = plan_->GetResidualPredicate();
+
+  const planner::PredicateExpression* full_predicate = plan_->GetPredicate();
+  const planner::PredicateExpression* where_predicate = plan_->GetWherePredicate();
+  const planner::PredicateExpression* nl_predicate =
+      full_predicate ? full_predicate : where_predicate;
+
+  // ------------------------------------------------------------------
+  // Step 3: Choose algorithm and execute
+  // ------------------------------------------------------------------
+    planner::JoinAlgorithm algo = used_small_left_point_probe
+      ? planner::JoinAlgorithm::NESTED_LOOP
+      : ChooseAlgorithm(left_rows, right_rows, join_type, join_keys, plan_->GetAlgorithm());
+
+  std::vector<JoinTuple> join_tuples;
+
+  bool decomposed = (plan_->HasLeftChildPlan() || plan_->HasRightChildPlan() ||
+                     plan_->GetLeftFilterPredicate() || plan_->GetRightFilterPredicate() ||
+                     !join_keys.empty() || residual);
+
+  if (algo == planner::JoinAlgorithm::HASH) {
+    bool ok = HashJoinExecutor::Execute(
+        left_rows, right_rows, schema_1, schema_2,
+        table_name_1, table_name_2, join_keys, residual, join_tuples);
+    if (!ok) algo = planner::JoinAlgorithm::NESTED_LOOP;
+  }
+
+  if (algo == planner::JoinAlgorithm::MERGE) {
+    // Sort both sides on the first join key before merge
+    if (!join_keys.empty()) {
+      int lk = schema_1->GetColumnIndex(join_keys[0].left_column);
+      int rk = schema_2->GetColumnIndex(join_keys[0].right_column);
+      if (lk >= 0 && rk >= 0) {
+        std::sort(left_rows.begin(), left_rows.end(),
+                  [lk](const JoinRowData& a, const JoinRowData& b) {
+                    return a.row_ptr->GetValue(lk).CompareLessThan(
+                               b.row_ptr->GetValue(lk)) == CmpBool::CmpTrue;
+                  });
+        std::sort(right_rows.begin(), right_rows.end(),
+                  [rk](const JoinRowData& a, const JoinRowData& b) {
+                    return a.row_ptr->GetValue(rk).CompareLessThan(
+                               b.row_ptr->GetValue(rk)) == CmpBool::CmpTrue;
+                  });
+      }
+    }
+    bool ok = MergeJoinExecutor::Execute(
+        left_rows, right_rows, schema_1, schema_2,
+        table_name_1, table_name_2, join_keys, residual, join_tuples);
+    if (!ok) algo = planner::JoinAlgorithm::NESTED_LOOP;
+  }
+
+  if (algo == planner::JoinAlgorithm::NESTED_LOOP) {
+    const planner::PredicateExpression* pred_for_nl =
+        decomposed ? (nl_predicate ? nl_predicate : where_predicate) : nl_predicate;
+
+    NestedLoopJoinExecutor::Execute(
+        left_rows, right_rows, join_type, schema_1, schema_2,
+        table_name_1, table_name_2, pred_for_nl, join_tuples);
+  }
+
+  // ------------------------------------------------------------------
+  // Step 4: WHERE post-filter pass.
+  // For INNER joins in decomposed mode, WHERE may already be folded into the
+  // join predicate. For OUTER joins, WHERE must be applied after null-extension
+  // semantics, even when ON decomposition/pushdown was used.
+  // ------------------------------------------------------------------
+  bool apply_post_where = where_predicate && (!decomposed || join_type != planner::JoinType::INNER);
+  if (apply_post_where) {
+    std::vector<JoinTuple> filtered;
+    for (const auto& tuple : join_tuples) {
+      Debug("Running join executor legacy");
+      std::shared_ptr<const storage::Row> lr;
+      std::shared_ptr<const storage::Row> rr;
+      if (tuple.primary_keys.size() >= 1 && !tuple.primary_keys[0].empty())
+        lr = table_1->LookupByKey(tuple.primary_keys[0], version_id, include_purged);
+      if (tuple.primary_keys.size() >= 2 && !tuple.primary_keys[1].empty())
+        rr = table_2->LookupByKey(tuple.primary_keys[1], version_id, include_purged);
+      if ((lr || rr) &&
+          JoinPredicateUtil::Evaluate(lr.get(), rr.get(), schema_1, schema_2,
+                                      table_name_1, table_name_2, where_predicate)) {
+        filtered.push_back(tuple);
+      }
+    }
+    join_tuples = std::move(filtered);
+  }
+
+  // ------------------------------------------------------------------
+  // Step 5: Build column names and return
+  // ------------------------------------------------------------------
+  std::vector<std::string> column_names;
+  std::vector<std::string> unqual_column_names;
+  const auto& cols1 = schema_1->GetColumns();
+  const auto& cols2 = schema_2->GetColumns();
+  column_names.reserve(cols1.size() + cols2.size());
+  unqual_column_names.reserve(cols1.size() + cols2.size());
+  for (const auto& col : cols1) {
+    column_names.push_back(table_name_1 + "." + col.name);
+    unqual_column_names.push_back(col.name);
+  }
+  for (const auto& col : cols2) {
+    column_names.push_back(table_name_2 + "." + col.name);
+    unqual_column_names.push_back(col.name);
+  }
+
+  auto result = ExecutionResult::SelectSuccessFromJoin(
+      std::move(join_tuples),
+      std::move(join_metadata),
+      std::move(column_names),
+      std::move(unqual_column_names),
+      version_id,
+      context.IsUndoDelete());
+
+  // Populate snapshot source rows from the join result — only rows
+  // that actually survive the join predicate get tracked.
+  if (context.CollectSnapshotSources()) {
+    // Deduplicate: a PK may appear in many join tuples but we only
+    // need to walk its version chain once.
+    std::unordered_set<std::string> seen;
+    for (const auto& tuple : result.join_tuples) {
+      if (tuple.primary_keys.size() >= 1 && !tuple.primary_keys[0].empty()) {
+        std::string k = "0:" + tuple.primary_keys[0];
+        if (seen.insert(k).second) {
+          result.snapshot_source_rows.push_back({table_1, tuple.primary_keys[0]});
+        }
+      }
+      if (tuple.primary_keys.size() >= 2 && !tuple.primary_keys[1].empty()) {
+        std::string k = "1:" + tuple.primary_keys[1];
+        if (seen.insert(k).second) {
+          result.snapshot_source_rows.push_back({table_2, tuple.primary_keys[1]});
+        }
+      }
     }
   }
-  
-  if (auto* unary_logical = dynamic_cast<const UnaryLogicalExpression*>(predicate)) {
-    bool child_result = EvaluateJoinPredicate(left_row, right_row, left_schema, right_schema,
-                                              left_table_name, right_table_name, unary_logical->GetChild());
-    return !child_result;  // NOT
+  Debug("result size in join is %lu", result.result_rows.size());
+  return result;
+}
+
+// ====================================================================
+// CreateChildExecutor
+// ====================================================================
+std::unique_ptr<AbstractExecutor> JoinExecutor::CreateChildExecutor(
+    const planner::AbstractPlan* child_plan) {
+  if (!child_plan) return nullptr;
+  switch (child_plan->GetType()) {
+    case planner::PlanType::SeqScan: {
+      const auto* p = static_cast<const planner::SeqScanPlan*>(child_plan);
+      return std::make_unique<SeqScanExecutor>(p, catalog_);
+    }
+    case planner::PlanType::IndexScan: {
+      const auto* p = static_cast<const planner::IndexScanPlan*>(child_plan);
+      return std::make_unique<IndexScanExecutor>(p, catalog_);
+    }
+    case planner::PlanType::Join: {
+      const auto* p = static_cast<const planner::JoinPlan*>(child_plan);
+      return std::make_unique<JoinExecutor>(p, catalog_);
+    }
+    default:
+      Warning("Unsupported child plan type in JOIN");
+      return nullptr;
   }
-  
-  return true;
 }
 
 }  // namespace executor

@@ -4,10 +4,29 @@
 #include "predicate_evaluator.h"
 #include "../type/value_factory.h"
 #include "../planner/predicate_expression.h"
+#include "../../../common/table_kv_encoder.h"
+#include <cctype>
 #include <iostream>
+#include <unordered_set>
 
 namespace sharddb {
 namespace executor {
+
+namespace {
+
+std::string NormalizeColumnName(std::string name) {
+  if (name.empty()) return name;
+  size_t dot = name.rfind('.');
+  if (dot != std::string::npos && dot + 1 < name.size()) {
+    name = name.substr(dot + 1);
+  }
+  for (char& ch : name) {
+    ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+  }
+  return name;
+}
+
+}  // namespace
 
 // Helper structure to store extracted key bounds
 struct IndexKeyBounds {
@@ -17,7 +36,10 @@ struct IndexKeyBounds {
   bool is_point_lookup = false;  // true if lower == upper for all keys
   bool has_bounds = false;        // true if we extracted meaningful bounds
   bool is_partial_key = false;    // true if we have a prefix match (some but not all keys)
+  bool use_range_scan = false;    // true if range scan should be used (including prefix+range)
+  size_t first_range_pos = SIZE_MAX;  // first indexed column with non-equality bound
   size_t num_exact_matches = 0;   // Number of leading columns with exact matches
+  std::unordered_set<std::string> matched_columns;  // Column names fully consumed by the index
 };
 
 // Extract index key bounds from predicate for the indexed columns
@@ -47,7 +69,7 @@ IndexKeyBounds ExtractIndexKeyBounds(
   
   // Helper to extract constraints from a single comparison
   auto extract_from_comparison = [&](const planner::ComparisonExpression* comp_expr) {
-    const std::string& col_name = comp_expr->GetColumnName();
+    const std::string col_name = NormalizeColumnName(comp_expr->GetColumnName());
     const type::Value& value = comp_expr->GetValue();
     
     // Find if this column is in the index
@@ -55,7 +77,7 @@ IndexKeyBounds ExtractIndexKeyBounds(
       uint32_t col_idx = indexed_columns[i];
       const auto& col = schema->GetColumns()[col_idx];
       
-      if (col.name == col_name) {
+      if (NormalizeColumnName(col.name) == col_name) {
         // Found matching indexed column
         switch (comp_expr->GetType()) {
           case planner::PredicateExprType::COMPARE_EQUAL:
@@ -181,9 +203,18 @@ IndexKeyBounds ExtractIndexKeyBounds(
       }
     }
   }
+
+  // Record which columns are fully consumed by the index (exact equality).
+  // These can be stripped from the residual predicate passed to CollectRows.
+  for (size_t i = 0; i < indexed_columns.size(); ++i) {
+    if (has_exact[i]) {
+      uint32_t col_idx = indexed_columns[i];
+      bounds.matched_columns.insert(schema->GetColumns()[col_idx].name);
+    }
+  }
   
   // Check for partial composite key scenario - leading columns have exact matches
-  // but not all columns are specified. This is perfect for prefix-based range scans.
+  // but not all columns are specified.
   if (bounds.has_bounds && !bounds.is_point_lookup) {
     // Count consecutive exact matches from the beginning
     size_t consecutive_exact = 0;
@@ -196,17 +227,98 @@ IndexKeyBounds ExtractIndexKeyBounds(
     }
     
     if (consecutive_exact > 0 && consecutive_exact < indexed_columns.size()) {
-      // We have a partial key match - build prefix from exact matches
+      // We have a partial key match - build prefix from exact matches.
       bounds.is_partial_key = true;
       bounds.num_exact_matches = consecutive_exact;
       bounds.prefix.reserve(consecutive_exact);
       for (size_t i = 0; i < consecutive_exact; ++i) {
         bounds.prefix.push_back(bounds.lower_bound[i].Copy());
       }
+
+      // If the first non-exact column has any bound, this is a true
+      // prefix+range case and should use ordered RangeScan, not PrefixScan.
+      size_t next = consecutive_exact;
+      if (next < indexed_columns.size() && (has_lower[next] || has_upper[next])) {
+        bounds.use_range_scan = true;
+        bounds.first_range_pos = next;
+      }
+    }
+
+    // If there was no exact-prefix case above, but bounds exist anywhere,
+    // we still use RangeScan.
+    if (!bounds.use_range_scan) {
+      for (size_t i = 0; i < indexed_columns.size(); ++i) {
+        if (!has_exact[i] && (has_lower[i] || has_upper[i])) {
+          bounds.use_range_scan = true;
+          bounds.first_range_pos = i;
+          break;
+        }
+      }
     }
   }
   
   return bounds;
+}
+
+// ---------------------------------------------------------------------------
+// StripMatchedColumns — remove index-consumed predicates from the tree
+// ---------------------------------------------------------------------------
+// Given an AND-tree of predicates, remove any leaf ComparisonExpression whose
+// column is in `matched_columns` AND whose comparison type is equality.
+// Returns the residual predicate (may be nullptr if everything was consumed).
+// The returned unique_ptr is a freshly-cloned subtree — the original is not
+// modified.
+// ---------------------------------------------------------------------------
+static std::unique_ptr<planner::PredicateExpression> StripMatchedColumns(
+    const planner::PredicateExpression* predicate,
+    const std::unordered_set<std::string>& matched_columns) {
+
+  if (!predicate || matched_columns.empty()) {
+    return predicate ? predicate->Clone() : nullptr;
+  }
+
+  switch (predicate->GetType()) {
+    // Leaf: equality comparison — strip if the column was consumed by the index
+    case planner::PredicateExprType::COMPARE_EQUAL: {
+      const auto* comp = static_cast<const planner::ComparisonExpression*>(predicate);
+      if (matched_columns.count(comp->GetColumnName())) {
+        return nullptr;  // consumed by index
+      }
+      return predicate->Clone();
+    }
+
+    // Leaf: range / other comparisons — keep (index narrows but doesn't
+    // guarantee exact filtering for non-equality ops)
+    case planner::PredicateExprType::COMPARE_GREATER_THAN:
+    case planner::PredicateExprType::COMPARE_GREATER_THAN_OR_EQUAL:
+    case planner::PredicateExprType::COMPARE_LESS_THAN:
+    case planner::PredicateExprType::COMPARE_LESS_THAN_OR_EQUAL:
+    case planner::PredicateExprType::COMPARE_NOT_EQUAL:
+    case planner::PredicateExprType::COMPARE_IS_NULL:
+    case planner::PredicateExprType::COMPARE_IS_NOT_NULL:
+    case planner::PredicateExprType::COMPARE_IN:
+    case planner::PredicateExprType::COMPARE_BETWEEN:
+      return predicate->Clone();
+
+    // AND: strip from both sides; if one side is fully consumed, return the other
+    case planner::PredicateExprType::LOGICAL_AND: {
+      const auto* logical = static_cast<const planner::BinaryLogicalExpression*>(predicate);
+      auto left  = StripMatchedColumns(logical->GetLeft(), matched_columns);
+      auto right = StripMatchedColumns(logical->GetRight(), matched_columns);
+      if (!left && !right) return nullptr;
+      if (!left)  return right;
+      if (!right) return left;
+      return std::make_unique<planner::BinaryLogicalExpression>(
+          planner::PredicateExprType::LOGICAL_AND,
+          std::move(left), std::move(right));
+    }
+
+    // OR / NOT — cannot safely strip partial branches; keep as-is
+    case planner::PredicateExprType::LOGICAL_OR:
+    case planner::PredicateExprType::LOGICAL_NOT:
+    default:
+      return predicate->Clone();
+  }
 }
 
 ExecutionResult IndexScanExecutor::Execute(const QueryContext& context) {
@@ -224,7 +336,7 @@ ExecutionResult IndexScanExecutor::Execute(const QueryContext& context) {
   // Normal index scan path
   const std::string& table_name = plan_->GetTableName();
   const std::string& index_name = plan_->GetIndexName();
-  
+
   // Get the table
   auto* table_entry = catalog_->GetTable(table_name);
   if (!table_entry) {
@@ -233,37 +345,34 @@ ExecutionResult IndexScanExecutor::Execute(const QueryContext& context) {
 
   const auto* schema = table_entry->GetSchema();
   auto* table = table_entry->GetTable();
-  
-  // Get the index
+
+  // Get the index (works for both PK and secondary indexes — the PK index
+  // is auto-created as "<table>_pk" in the catalog at table creation time).
   auto* index = table_entry->GetIndex(index_name);
   if (!index) {
     return ExecutionResult::Error(Status::ExecutionError("Index '" + index_name + "' not found"));
   }
-  
+  Debug("Running index scan plan on index %s", index_name.c_str());
+
   // Get the version from context
   const VersionId& version_id = context.GetVersionId();
 
-  // Prepare result
-  std::vector<std::vector<type::Value>> result_rows;
+  // Prepare column projection.
+  // We only build the column_names list here; the actual physical-to-projected
+  // mapping is handled lazily via BuildProjectionMap()/GetProjectedValue() at
+  // serialization time, since we return zero-copy row_ptr results.
+  std::vector<std::shared_ptr<const storage::Row>> matching_rows;
   std::vector<std::string> column_names;
-  
-  // Determine which columns to project
   const auto& projection_cols = plan_->GetProjectionColumns();
-  std::vector<uint32_t> projected_col_indices;
-  
+
   if (plan_->IsSelectAll()) {
-    // SELECT * - all columns
     const auto& columns = schema->GetColumns();
-    column_names.reserve(columns.size());  // OPTIMIZATION: Reserve capacity
-    projected_col_indices.reserve(columns.size());  // OPTIMIZATION: Reserve capacity
+    column_names.reserve(columns.size());
     for (size_t i = 0; i < columns.size(); ++i) {
       column_names.push_back(columns[i].name);
-      projected_col_indices.push_back(i);
     }
   } else {
-    // SELECT specific columns
-    column_names.reserve(projection_cols.size());  // OPTIMIZATION: Reserve capacity
-    projected_col_indices.reserve(projection_cols.size());  // OPTIMIZATION: Reserve capacity
+    column_names.reserve(projection_cols.size());
     for (const auto& col_name : projection_cols) {
       int col_idx = schema->GetColumnIndex(col_name);
       if (col_idx < 0) {
@@ -271,33 +380,24 @@ ExecutionResult IndexScanExecutor::Execute(const QueryContext& context) {
             Status::SchemaMismatch("Column '" + col_name + "' does not exist in table"));
       }
       column_names.push_back(col_name);
-      projected_col_indices.push_back(static_cast<uint32_t>(col_idx));
     }
   }
 
-  // Extract index key bounds from predicate
-  std::vector<index::IndexEntry> index_entries;
-  
   const auto* predicate = plan_->GetPredicate();
-  
-  // Get the indexed columns
   const auto& idx_cols = index->GetIndexedColumns();
-  
-  // OPTIMIZATION: Check if this is a primary key lookup
   const auto& pk_columns = table_entry->GetPrimaryKeyColumns();
-  bool use_pk_lookup = false;
-  const storage::Row* single_row = nullptr;
-  
-  if (predicate && !pk_columns.empty() && idx_cols == pk_columns) {
-    // This index is on the primary key - check for direct lookup
+
+  // =====================================================================
+  // Point-read fast path (proto::Write mode only)
+  // =====================================================================
+  // When the caller passes a proto::Write (ExecPointRead), we need both
+  // committed + prepared versions for a single PK key.  This is a special
+  // storage-level operation (PointReadByKey) that bypasses the index.
+  // =====================================================================
+  if (context.GetWrite() != nullptr && predicate && !pk_columns.empty() && idx_cols == pk_columns) {
     auto pk_values = PredicateEvaluator::ExtractPrimaryKeyEquality(
         predicate, pk_columns, schema);
-    
     if (pk_values.has_value()) {
-      // We have equality conditions on all PK columns - use direct lookup!
-      use_pk_lookup = true;
-      
-      // OPTIMIZATION: Build key values in PK column order, serialize directly
       std::vector<type::Value> key_values;
       key_values.reserve(pk_columns.size());
       for (uint32_t pk_col_idx : pk_columns) {
@@ -306,58 +406,61 @@ ExecutionResult IndexScanExecutor::Execute(const QueryContext& context) {
           key_values.push_back(it->second);
         }
       }
-      
-  std::string key = storage::SerializeKey(key_values, schema, pk_columns);
 
-  // Direct key lookup. Include purged versions if in purge mode
-  bool include_purged = context.IsUndoDelete();
-  single_row = table->LookupByKey(key, version_id, include_purged);
+      std::string key = storage::SerializeKey(key_values, schema, pk_columns);
+      Debug("PointRead direct hash lookup, key=%s", key.c_str());
+
+      std::vector<std::shared_ptr<const storage::Row>> point_read_rows;
+      point_read_rows.reserve(2);
+      table->PointReadByKey(key, version_id, point_read_rows);
+      assert(point_read_rows.size() <= 2);
+      return ExecutionResult::SelectSuccessFromRows(
+          std::move(point_read_rows), std::move(column_names), schema);
     }
+    // Fall through — if PK extraction failed (partial match etc.), use
+    // the regular index-scan path below.
   }
-  
-  if (use_pk_lookup) {
-    // Primary key optimization path - process single row
-    std::vector<const storage::Row*> matching_rows;
-    
-  if (single_row && !single_row->IsDeleted()) {
-      // Still need to check remaining predicates
-      bool matches = true;
-      if (predicate) {
-        matches = PredicateEvaluator::Evaluate(single_row, schema, predicate);
-      }
-      
-      if (matches) {
-        matching_rows.push_back(single_row);
-      }
-    }
-    
-    return ExecutionResult::SelectSuccessFromRows(std::move(matching_rows), std::move(column_names), schema);
-  }
-  
-  // Regular index scan
-  // Try to extract specific bounds from the predicate
+
+  // =====================================================================
+  // Unified index scan: uses OrderedMapIndex for ALL lookups (PK and
+  // secondary) via Lookup / PrefixScan / RangeScan.
+  // =====================================================================
+  Debug("Extracting index key bounds for %s", index_name.c_str());
+
   IndexKeyBounds bounds = ExtractIndexKeyBounds(predicate, idx_cols, schema);
-  
+    Debug("Index bounds summary: has_bounds=%d point=%d partial=%d prefix_eq=%zu use_range=%d first_range_pos=%zu",
+      bounds.has_bounds, bounds.is_point_lookup, bounds.is_partial_key,
+      bounds.num_exact_matches, bounds.use_range_scan, bounds.first_range_pos);
+
+  // Build the residual predicate by removing conditions the index already
+  // enforced.  If every predicate term was consumed, residual is nullptr
+  // (meaning all candidate rows from the index satisfy the WHERE clause).
+  auto residual_predicate = StripMatchedColumns(predicate, bounds.matched_columns);
+  if (residual_predicate) {
+    Debug("Residual predicate after index: %s", residual_predicate->ToString().c_str());
+  } else {
+    Debug("No residual predicate — index fully covers the WHERE clause");
+  }
+
+  std::vector<index::IndexEntry> index_entries;
   if (bounds.has_bounds) {
-    // We extracted specific bounds - use them for a targeted range scan
     if (bounds.is_point_lookup) {
-      // Point lookup optimization - exact match on all indexed columns
-      // lower bound should be the key to lookup
+      Debug("Index point lookup on %s", index_name.c_str());
       index_entries = index->Lookup(bounds.lower_bound, version_id);
-    } else if (bounds.is_partial_key) {
-      // Partial composite key scenario - use prefix-based range scan
-      // Example: WHERE first_pk = X AND second_pk = Y (but third_pk is unspecified)
-      // This efficiently scans only entries matching the prefix
+    } else if (bounds.is_partial_key && !bounds.use_range_scan) {
+      Debug("Index prefix scan on %s (%zu leading cols)", index_name.c_str(), bounds.num_exact_matches);
       index_entries = index->PrefixScan(bounds.prefix, version_id);
     } else {
-      // Range scan with extracted bounds
+      Debug("Index range scan on %s (prefix_eq=%zu first_range_pos=%zu)",
+            index_name.c_str(), bounds.num_exact_matches, bounds.first_range_pos);
       index_entries = index->RangeScan(bounds.lower_bound, bounds.upper_bound, version_id);
     }
   } else {
-    // No useful bounds extracted - fall back to full index scan
+    // No useful bounds — full index scan with min/max range
+    Debug("Full index scan (no bounds) on %s", index_name.c_str());
     std::vector<type::Value> lower_bound, upper_bound;
-    lower_bound.reserve(idx_cols.size());  // OPTIMIZATION: Reserve capacity
-    upper_bound.reserve(idx_cols.size());  // OPTIMIZATION: Reserve capacity
+    lower_bound.reserve(idx_cols.size());
+    upper_bound.reserve(idx_cols.size());
     for (uint32_t col_idx : idx_cols) {
       const auto& col = schema->GetColumns()[col_idx];
       lower_bound.push_back(type::ValueFactory::GetMinValueByType(col.type));
@@ -365,35 +468,216 @@ ExecutionResult IndexScanExecutor::Execute(const QueryContext& context) {
     }
     index_entries = index->RangeScan(lower_bound, upper_bound, version_id);
   }
+  Debug("Index returned %zu raw entries", index_entries.size());
 
-  // Fetch rows from index entries
-  std::vector<const storage::Row*> matching_rows;
-  
-  for (const auto& entry : index_entries) {
-    if (entry.deleted) continue;
-    
-    // Use primary key to lookup the row in the table
-    // Use the query's version_id, not the entry's version_id
-  // Use the query's include_purged flag when performing table lookup
-  bool include_purged = context.IsUndoDelete();
-  const storage::Row* row = table->LookupByKey(entry.primary_key, version_id, include_purged);
-    
-    // Skip deleted or purged rows - LookupByKey returns nullptr for purged rows
-    if (!row || row->IsDeleted()) {
-      continue;
+  // Deduplicate index entries by primary key and collect the keys
+  std::vector<std::string> primary_keys;
+  {
+    std::unordered_set<std::string> seen;
+    primary_keys.reserve(index_entries.size());
+    for (const auto& entry : index_entries) {
+      if (!entry.deleted && seen.insert(entry.primary_key).second) {
+        primary_keys.push_back(entry.primary_key);
+      }
     }
-    
-    // Apply remaining predicates not covered by index
-    if (predicate) {
-      bool matches = PredicateEvaluator::Evaluate(row, schema, predicate);
-      if (!matches) continue;
+  }
+  Debug("Index dedup candidate PKs: %zu", primary_keys.size());
+  if(residual_predicate) {
+    Debug("Index returned %zu candidate PKs, collecting rows for predicate %s", primary_keys.size(), residual_predicate->ToString().c_str());
+  }
+  // Dispatch to the shared version-chain walker (handles all 3 modes).
+  // Pass the residual predicate so only non-index conditions are re-evaluated.
+  CollectRows(context, table, schema, residual_predicate.get(), table_name,
+              pk_columns, primary_keys, version_id, matching_rows);
+    Debug("CollectRows selected %zu row(s) from %zu candidate PK(s)",
+      matching_rows.size(), primary_keys.size());
+
+  auto result = ExecutionResult::SelectSuccessFromRows(
+      std::move(matching_rows), std::move(column_names), schema);
+  if (context.CollectSnapshotSources()) {
+    result.snapshot_source_rows.reserve(result.result_rows.size());
+    for (const auto& rr : result.result_rows) {
+      if (rr.row_ptr) {
+        std::string rpk = storage::SerializeKey(*rr.row_ptr, schema, pk_columns);
+        result.snapshot_source_rows.push_back({table, std::move(rpk)});
+      }
     }
-    
-    // Zero-copy: just store the row pointer
-    matching_rows.push_back(row);
+  }
+  Debug("Returning result: size %lu", result.result_rows.size());
+  if(result.result_rows.size() == 0 && predicate) {
+    Debug("Index Scan: Result row size is empty with predicate %s", predicate->ToString().c_str());
+  }
+  return result;
+}
+
+// ---------------------------------------------------------------------------
+// EncodeRowPK — encode a row's primary-key columns for the read set
+// ---------------------------------------------------------------------------
+std::string IndexScanExecutor::EncodeRowPK(
+    const storage::Row* row,
+    const std::string& table_name,
+    const std::vector<uint32_t>& pk_columns) {
+  std::vector<std::string> pk_strs;
+  pk_strs.reserve(pk_columns.size());
+  for (uint32_t col : pk_columns) {
+    pk_strs.push_back(row->GetValue(col).ToString());
+  }
+  return EncodeTableRow(table_name, pk_strs);
+}
+
+// ---------------------------------------------------------------------------
+// CollectRows — unified version-chain walker for all three context modes
+// ---------------------------------------------------------------------------
+// Handles FindSnapshot, MaterializedSnapshot, and Normal in a single method,
+// eliminating the previous 6 duplicate code blocks (3 modes × 2 paths).
+// ---------------------------------------------------------------------------
+void IndexScanExecutor::CollectRows(
+    const QueryContext& context,
+    storage::Table* table,
+    const catalog::TableSchema* schema,
+    const planner::PredicateExpression* predicate,
+    const std::string& table_name,
+    const std::vector<uint32_t>& pk_columns,
+    const std::vector<std::string>& primary_keys,
+    const VersionId& version_id,
+    std::vector<std::shared_ptr<const storage::Row>>& out_rows) {
+
+  auto* query_read_set_mgr = context.GetMutableQueryReadSetMgr();
+  Debug("CollectRows: %zu keys, predicate=%s", primary_keys.size(),
+          predicate ? predicate->ToString().c_str() : "(none)");
+  // ---- Mode 1: FindSnapshot ----
+  if (context.HasSnapshotMgr()) {
+    const auto* read_prepared_pred = context.GetReadPreparedPred();
+    size_t snapshot_prepared_k = context.GetSnapshotPreparedK();
+    size_t selected_before = out_rows.size();
+
+    for (const auto& key : primary_keys) {
+      bool found_committed = false;
+      size_t num_prepared_iters = 0;
+
+      table->WalkKeyVersions(key, version_id, [&](std::shared_ptr<const storage::Row> row, bool /*is_first*/) -> bool {
+        if (row->IsForceMaterialized()) return false;
+
+        const Timestamp& row_time = row->GetVersionTimestamp();
+
+
+        if (row->IsCommitted()) {
+          found_committed = true;
+          if (context.CollectSnapshotSources() && context.HasSnapshotMgr()) {
+            context.AddSnapshotEvidence(table, key, row->GetTxnDigest(), row_time, true);
+          }
+          bool matches = !predicate ||
+                         PredicateEvaluator::Evaluate(row.get(), schema, predicate);
+          if (matches) {
+            if (query_read_set_mgr) {
+              std::string encoded = EncodeRowPK(row.get(), table_name, pk_columns);
+              query_read_set_mgr->AddToReadSet(std::move(encoded), row_time);
+            }
+            out_rows.push_back(std::move(row));
+          }
+          return true;  // done with this key
+        }
+
+        // Prepared version
+        if (found_committed) return true;
+
+        const std::string& txn_digest = row->GetTxnDigest();
+        bool should_add = !txn_digest.empty() &&
+                          num_prepared_iters < snapshot_prepared_k &&
+                          read_prepared_pred && (*read_prepared_pred)(txn_digest);
+        if (should_add) {
+          if (context.CollectSnapshotSources() && context.HasSnapshotMgr()) {
+            context.AddSnapshotEvidence(table, key, txn_digest, row_time, false);
+          }
+          num_prepared_iters++;
+
+          if (num_prepared_iters == 1) {
+            bool matches = !predicate ||
+                           PredicateEvaluator::Evaluate(row.get(), schema, predicate);
+            if (matches) {
+              if (query_read_set_mgr) {
+                std::string encoded = EncodeRowPK(row.get(), table_name, pk_columns);
+                query_read_set_mgr->AddToReadSet(std::move(encoded), row_time);
+                if (!txn_digest.empty()) {
+                  query_read_set_mgr->AddToDepSet(txn_digest, row_time);
+                }
+              }
+              out_rows.push_back(std::move(row));
+            }
+          }
+        }
+        return num_prepared_iters >= snapshot_prepared_k;
+      });
+    }
+    Debug("CollectRows[FindSnapshot]: scanned_keys=%zu selected_rows=%zu",
+          primary_keys.size(), out_rows.size() - selected_before);
+    return;
   }
 
-  return ExecutionResult::SelectSuccessFromRows(std::move(matching_rows), std::move(column_names), schema);
+  // ---- Mode 2: MaterializedSnapshot ----
+  if (context.IsSnapshotRead()) {
+    const auto* snapshot_set = context.GetSnapshotSet();
+    size_t selected_before = out_rows.size();
+
+    for (const auto& key : primary_keys) {
+      table->WalkKeyVersions(key, version_id, [&](std::shared_ptr<const storage::Row> row, bool /*is_first*/) -> bool {
+        // Visibility: committed always; prepared/force-mat only if in snapshot set
+        if (!row->IsCommitted()) {
+          const std::string& txn_digest = row->GetTxnDigest();
+          if (txn_digest.empty() || !snapshot_set ||
+              snapshot_set->find(txn_digest) == snapshot_set->end()) {
+            return false;  // not visible, continue
+          }
+        }
+
+        bool matches = !predicate ||
+                       PredicateEvaluator::Evaluate(row.get(), schema, predicate);
+        if (matches) {
+          if (query_read_set_mgr) {
+            const Timestamp& row_time = row->GetVersionTimestamp();
+            std::string encoded = EncodeRowPK(row.get(), table_name, pk_columns);
+            query_read_set_mgr->AddToReadSet(std::move(encoded), row_time);
+            if (!row->IsCommitted() && !row->GetTxnDigest().empty()) {
+              query_read_set_mgr->AddToDepSet(row->GetTxnDigest(), row_time);
+            }
+          }
+          out_rows.push_back(std::move(row));
+        }
+        return true;  // done — first visible version
+      });
+    }
+    Debug("CollectRows[MaterializedSnapshot]: scanned_keys=%zu selected_rows=%zu",
+          primary_keys.size(), out_rows.size() - selected_before);
+    return;
+  }
+
+  // ---- Mode 3: Normal (non-snapshot) ----
+  bool include_purged = context.IsUndoDelete();
+  size_t selected_before = out_rows.size();
+
+  for (const auto& key : primary_keys) {
+    auto row = table->LookupByKey(key, version_id, include_purged);
+    if (!row || row->IsDeleted()) continue;
+
+    bool matches = !predicate ||
+                   PredicateEvaluator::Evaluate(row.get(), schema, predicate);
+    if (!matches) continue;
+
+    if (query_read_set_mgr) {
+      const Timestamp& row_time = row->GetVersionTimestamp();
+      std::string encoded = EncodeRowPK(row.get(), table_name, pk_columns);
+      Debug("IndexScan ReadSet: encoded key: %s. Version: [%lu:%lu]",
+            encoded.c_str(), row_time.getTimestamp(), row_time.getID());
+      query_read_set_mgr->AddToReadSet(std::move(encoded), row_time);
+      if (!row->IsCommitted() && !row->GetTxnDigest().empty()) {
+        query_read_set_mgr->AddToDepSet(row->GetTxnDigest(), row_time);
+      }
+    }
+
+    out_rows.push_back(std::move(row));
+  }
+  Debug("CollectRows[Normal]: scanned_keys=%zu selected_rows=%zu",
+        primary_keys.size(), out_rows.size() - selected_before);
 }
 
 ExecutionResult IndexScanExecutor::ExecuteWithChild(const QueryContext& context, const planner::AbstractPlan* child_plan) {
@@ -430,34 +714,15 @@ ExecutionResult IndexScanExecutor::ExecuteWithChild(const QueryContext& context,
     return child_result;
   }
   
-  // Filter child results based on our predicate
-  const auto& input_rows = child_result.GetRows();
-  const auto& input_columns = child_result.GetColumnNames();
-  
-  std::vector<std::vector<type::Value>> result_rows;
-  std::vector<std::string> result_columns = input_columns;  // Keep same columns
-  
-  // Apply predicate to filter rows from child
-  for (const auto& row : input_rows) {
-    bool matches = true;
-    
-    if (plan_->GetPredicate()) {
-      // Need to evaluate predicate - but we don't have a Row object
-      // For now, if there's a predicate, we can't filter child results
-      // TODO: Implement predicate evaluation on value vectors
-      matches = true;
-    }
-    
-    if (matches) {
-      std::vector<type::Value> row_copy;
-      for (const auto& val : row) {
-        row_copy.push_back(val.Copy());
-      }
-      result_rows.push_back(std::move(row_copy));
-    }
+  // Filter child results based on our predicate — work directly on result_rows.
+  // If no predicate, return child result as-is (zero copy).
+  if (!plan_->GetPredicate()) {
+    return std::move(child_result);
   }
   
-  return ExecutionResult::SelectSuccess(std::move(result_rows), std::move(result_columns));
+  // TODO: Implement predicate evaluation on ResultRow objects.
+  // For now, pass through all rows when a predicate exists.
+  return std::move(child_result);
 }
 
 }  // namespace executor

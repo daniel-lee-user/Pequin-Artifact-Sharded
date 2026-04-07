@@ -1248,6 +1248,38 @@ std::string SQLTransformer::GenerateLoadStatement(const std::string &table_name,
     return load_statement;
 }
 
+// Same as GenerateLoadStatement but produces one INSERT per row instead of
+// batching all rows into a single multi-row INSERT.
+std::vector<std::string> SQLTransformer::GenerateLoadStatementsSingleRow(const std::string &table_name, const std::vector<std::vector<std::string>> &row_segment, int segment_no){
+
+    const ColRegistry &col_registry = TableRegistry.at(table_name);
+    std::vector<std::string> load_statements;
+    load_statements.reserve(row_segment.size());
+
+    for(auto &row: row_segment){
+        std::string load_statement = fmt::format("INSERT INTO {0} VALUES (", table_name);
+        if(fine_grained_quotes){ // Use this to add fine grained quotes:
+            for(int i = 0; i < row.size(); ++i){
+                if(col_registry.col_quotes[i])  load_statement += "\'" + row[i]  + "\'" + ", ";
+                else load_statement += row[i] + ", ";
+            }
+        }
+        else{ //Otherwise, just add quotes to everything
+            for(auto &col_val: row){
+                load_statement += "\'" + col_val  + "\'" + ", ";
+            }
+        }
+    
+        load_statement.resize(load_statement.length()-2); //remove trailing ", "
+        load_statement += ");";
+
+        Debug("Generate Single-Row Load Statement for Table %s. Segment %d. Statement: %s", table_name.c_str(), segment_no, load_statement.substr(0, 1000).c_str());
+        load_statements.push_back(std::move(load_statement));
+    }
+
+    return load_statements;
+}
+
 
 //NOTE: Peloton does not support WHERE IN syntax for delete statements. => must use the generator version that creates separate delete statements.
 //TODO: Turn into a bunch of (x=4 OR x=5 OR x=7 OR) AND (y=a OR y=b OR) .. statements...
@@ -1447,6 +1479,68 @@ void SQLTransformer::GenerateTableWriteStatement(std::string &write_statement, s
     return;  
 }
 
+// Same as GenerateTableWriteStatement (vector overload) but produces one
+// INSERT per row instead of batching all non-delete rows into a single
+// multi-row INSERT.
+void SQLTransformer::GenerateTableWriteStatementsSingleRow(std::vector<std::string> &write_statements, std::vector<std::string> &delete_statements, const std::string &table_name, const TableWrite &table_write){
+    //Create separate INSERT statements for each insertion
+        //NOTE: Inserts must always insert -- even if value exists ==> Insert new row.
+    //Create separate Delete statements for each delete
+
+    const ColRegistry &col_registry = TableRegistry.at(table_name);
+
+    for(auto &row: table_write.rows()){
+          UW_ASSERT(part);
+        if ((*part)(table_name, row.column_values(), num_shards, groupIdx, dummyTxnGroups) % num_groups != groupIdx) {
+            continue;
+        } 
+        
+        if(row.has_deletion() && row.deletion()){
+            delete_statements.push_back("");
+            std::string &delete_statement = delete_statements.back();
+            delete_statement = fmt::format("DELETE FROM {0} WHERE ", table_name);
+
+            for(auto &[col_name, p_idx]: col_registry.primary_key_cols_idx){
+                if(fine_grained_quotes){
+                    if(col_registry.col_quotes[p_idx]) delete_statement += col_name + "=" + "\'" + row.column_values()[p_idx] + "\'" + " AND ";
+                    else delete_statement += col_name + "=" + row.column_values()[p_idx] + " AND ";
+                }
+                else{
+                    delete_statement += col_name + "=" + "\'" + row.column_values()[p_idx] + "\'" + " AND ";
+                }
+            }
+
+            delete_statement.resize(delete_statement.length()-5); //Remove trailing " AND "
+            delete_statement += ";";
+        }
+        else{
+            Debug("Table[%s]: insert single row with pkey: ", table_name.c_str());
+
+            std::string write_statement = fmt::format("INSERT INTO {0} VALUES (", table_name);
+            UW_ASSERT(row.column_values_size() == col_registry.col_names.size());
+            if(fine_grained_quotes){ // Use this to add fine grained quotes:
+                for(int i = 0; i < row.column_values_size(); ++i){
+                    Debug("Row-col value: %s", row.column_values()[i].c_str());
+                    if(col_registry.primary_key_cols.count(col_registry.col_names[i])) Debug("Table[%s][%d]:  %s", table_name.c_str(), i, row.column_values()[i].c_str());
+                    if(col_registry.col_quotes[i])  write_statement += "\'" + row.column_values()[i]  + "\'" + ", ";
+                    else write_statement += row.column_values()[i] + ", ";
+                }
+            }
+            else{
+                for(auto &col_val: row.column_values()){
+                    write_statement += "\'" + col_val  + "\'" + ", ";
+                }
+            }
+        
+            write_statement.resize(write_statement.length()-2); //remove trailing ", "
+            write_statement += ");";
+            write_statements.push_back(std::move(write_statement));
+        }
+    }
+    
+    return;  
+}
+
 void SQLTransformer::GenerateTablePurgeStatement(std::string &purge_statement, const std::string &table_name, const TableWrite &table_write){
     const ColRegistry &col_registry = TableRegistry.at(table_name);
 
@@ -1496,6 +1590,46 @@ void SQLTransformer::GenerateTablePurgeStatement(std::string &purge_statement, c
         //NOTE: Inserts must always insert -- even if value exists ==> Insert new row.
         purge_statement = fmt::format("INSERT INTO {0} VALUES ", table_name) + purge_statement;
         purge_statement += ";";
+    }
+}
+
+// Same as GenerateTablePurgeStatement but produces one INSERT per row instead
+// of batching all rows into a single multi-row INSERT.
+void SQLTransformer::GenerateTablePurgeStatementsSingleRow(std::vector<std::string> &purge_statements, const std::string &table_name, const TableWrite &table_write){
+    const ColRegistry &col_registry = TableRegistry.at(table_name);
+
+    if(table_write.rows().empty()){
+        return;
+    } 
+
+    for(auto &row: table_write.rows()){
+        UW_ASSERT(part);
+        if ((*part)(table_name, row.column_values(), num_shards, groupIdx, dummyTxnGroups) % num_groups != groupIdx){
+            continue; 
+        }
+       
+        std::string purge_statement = fmt::format("INSERT INTO {0} VALUES (", table_name);
+        if(fine_grained_quotes){ // Use this to add fine grained quotes:
+            for(int i = 0; i < row.column_values_size(); ++i){
+                if(row.column_values()[i].empty()){  //INSERT statements cannot have empty values. Deletes however include only the primary key columns, so we create some dummy values (0) here.
+                    if(col_registry.col_quotes[i])  purge_statement += "\'0\', ";
+                    else purge_statement += "0, ";
+                }
+                else{
+                    if(col_registry.col_quotes[i])  purge_statement += "\'" + row.column_values()[i]  + "\'" + ", ";
+                    else purge_statement += row.column_values()[i] + ", ";
+                }
+            }
+        }
+        else{
+            for(auto &col_val: row.column_values()){
+                purge_statement += "\'" + col_val  + "\'" + ", ";
+            }
+        }
+    
+        purge_statement.resize(purge_statement.length()-2); //remove trailing ", "
+        purge_statement += ");";
+        purge_statements.push_back(std::move(purge_statement));
     }
 }
 

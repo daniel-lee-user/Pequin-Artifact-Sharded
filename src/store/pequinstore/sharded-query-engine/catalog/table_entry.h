@@ -45,7 +45,10 @@ class TableEntry {
 
   // --- DML operations (forwarded to Table) ---
   // Takes values by rvalue reference to avoid unnecessary copies
-  storage::Row* InsertRow(std::vector<type::Value>&& values, const VersionId& vid, bool committed = true, bool is_purge = false, bool is_deleted = false);
+  storage::Row* InsertRow(std::vector<type::Value>&& values, const VersionId& vid, 
+                          bool committed = true, bool is_purge = false, bool is_deleted = false,
+                          const std::string& txn_digest = "", bool force_materialized = false,
+                          std::shared_ptr<const pequinstore::proto::CommittedProof> commit_proof = nullptr);
   
   // REMOVED: GetRowVersion() - dead code from row-index-based storage
   // Use LookupByKey() on the table directly instead

@@ -47,6 +47,7 @@
 #include "store/pequinstore/phase1validator.h"
 #include "store/pequinstore/sharedbatchsigner.h"
 #include "store/pequinstore/sharedbatchverifier.h"
+#include "store/pequinstore/table_store_interface_sharded.h"
 #include <fmt/core.h>
 #include <valgrind/memcheck.h>
 
@@ -171,7 +172,15 @@ Server::Server(const transport::Configuration &config, int groupIdx, int idx,
 
     if (TEST_QUERY) {
       table_store = new ToyTableStore(); // Just a black hole
+    } else if(params.use_sharded_db) {
+      Warning("Using sharded DB");
+      table_store = new ShardedTableStore(&params.query_params, table_registry_path,
+          std::bind(&Server::FindTableVersion, this, 
+                        std::placeholders::_1, std::placeholders::_2, std::placeholders::_3, std::placeholders::_4, 
+                        std::placeholders::_5, std::placeholders::_6, std::placeholders::_7, std::placeholders::_8),
+          std::move(read_prepared_pred));
     } else {
+      Warning("Using Peloton");
       int num_threads = std::thread::hardware_concurrency();
       if(num_threads > 8) Warning("more than 8 threads"); //num_threads = 8;
       //num_threads = num_threads - 2; //technically only need 6 since we use 1 thread for networking and 1 thread as mainThread
@@ -862,8 +871,14 @@ void Server::LoadTableRows(const std::string &table_name, const std::vector<std:
     //TODO: Pass a pointer to row segment instead of it... (TODO: Allocate row segment and then delete)
     // auto f = [this, genesis_proof, genesis_ts, genesis_txn_dig, table_name, segment_no, row_segment](){
       Debug("Loading Table: %s [Segment: %d]. On core %d", table_name.c_str(), segment_no, sched_getcpu());
-
-      table_store->LoadTable(table_store->sql_interpreter.GenerateLoadStatement(table_name, *row_segment, segment_no), genesis_txn_dig, genesis_ts, genesis_proof);
+      if(!params.use_sharded_db) {
+        table_store->LoadTable(table_store->sql_interpreter.GenerateLoadStatement(table_name, *row_segment, segment_no), genesis_txn_dig, genesis_ts, genesis_proof);
+      } else {
+        std::vector<std::string> load_statements = table_store->sql_interpreter.GenerateLoadStatementsSingleRow(table_name, *row_segment, segment_no);
+        for(const auto &load_statement : load_statements) {
+          table_store->LoadTable(load_statement, genesis_txn_dig, genesis_ts, genesis_proof);
+        }
+      }
       delete row_segment;
       Notice("Finished loading Table: %s [Segment: %d]. On core %d", table_name.c_str(), segment_no, sched_getcpu());
        return (void*) true;

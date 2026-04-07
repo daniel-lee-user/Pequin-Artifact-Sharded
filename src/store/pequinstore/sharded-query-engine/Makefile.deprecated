@@ -1,0 +1,104 @@
+CXX = g++
+CFLAGS = -w -std=c++17 -Wall -I./ -I./third_party/sql-parser/src/ -I./third_party/tlx -I../../.. -I../../../.obj/gen
+LDFLAGS = -L./third_party/sql-parser -lsqlparser -ltbb
+
+# External dependencies
+TIMESTAMP_OBJ = ../../../.obj/store/common/timestamp.o
+
+# Find all source directories except third_party, build, and test
+SRC_DIRS := $(shell find . -type d -not -path "./third_party/*" -not -path "./.*" -not -path "./build/*" -not -path "./test" -not -path "./test/*")
+SRC_CPP_FILES := $(foreach dir, $(SRC_DIRS), $(wildcard $(dir)/*.cpp))
+SRC_CC_FILES := $(foreach dir, $(SRC_DIRS), $(wildcard $(dir)/*.cc))
+SRC_TIMESTAMP = ../../common/timestamp.cc
+# Exclude interactive_shell.cpp and test files from library object files
+OBJ_FILES := $(filter-out ./interactive_shell.o ./test%.o ./main_test.o ./queryexec-test.o ./example_parameterized_usage.o, $(SRC_CPP_FILES:.cpp=.o) $(SRC_CC_FILES:.cc=.o)) $(SRC_TIMESTAMP:.cc=.o)
+
+# Test executables
+TARGET = sharddb-test
+TARGET2 = queryexec-test
+TARGET3 = test-update-delete
+TARGET4 = test-architecture
+TARGET5 = test-seq-scan
+TARGET6 = test-predicates
+TARGET7 = test-advanced-predicates
+TARGET8 = test-update-predicates
+TARGET9 = test-update-all-rows
+TARGET10 = test-secondary-index
+TARGET11 = test-committed-purge
+TARGET12 = test-limit-offset
+TARGET13 = test-order-by
+TARGET14 = test-group-by
+TARGET15 = test-join
+TARGET16 = test-tpcc
+
+# Interactive shell
+SHELL_TARGET = sharddb
+
+all: $(TARGET) $(TARGET2) $(TARGET3) $(TARGET4) $(TARGET5) $(TARGET6) $(TARGET7) $(TARGET8) $(TARGET9) $(TARGET10) $(TARGET11) $(TARGET12) $(TARGET13) $(TARGET14) $(TARGET15) $(TARGET16) $(SHELL_TARGET)
+
+$(TARGET): $(OBJ_FILES) test/main_test.o
+	$(CXX) $(CFLAGS) -o $@ $^ $(LDFLAGS)
+
+$(TARGET2): $(OBJ_FILES) test/queryexec-test.o
+	$(CXX) $(CFLAGS) -o $@ $^ $(LDFLAGS)
+
+$(TARGET3): $(OBJ_FILES) test/test_update_delete.o
+	$(CXX) $(CFLAGS) -o $@ $^ $(LDFLAGS)
+
+$(TARGET4): $(OBJ_FILES) test/test_architecture.o
+	$(CXX) $(CFLAGS) -o $@ $^ $(LDFLAGS)
+
+$(TARGET5): $(OBJ_FILES) test/test_seq_scan.o
+	$(CXX) $(CFLAGS) -o $@ $^ $(LDFLAGS)
+
+$(TARGET6): $(OBJ_FILES) test/test_predicates.o
+	$(CXX) $(CFLAGS) -o $@ $^ $(LDFLAGS)
+
+$(TARGET7): $(OBJ_FILES) test/test_advanced_predicates.o
+	$(CXX) $(CFLAGS) -o $@ $^ $(LDFLAGS)
+
+$(TARGET8): $(OBJ_FILES) test/test_update_predicates.o
+	$(CXX) $(CFLAGS) -o $@ $^ $(LDFLAGS)
+
+$(TARGET9): $(OBJ_FILES) test/test_update_all_rows.o
+	$(CXX) $(CFLAGS) -o $@ $^ $(LDFLAGS)
+
+$(TARGET10): $(OBJ_FILES) test/test_secondary_index.o
+	$(CXX) $(CFLAGS) -o $@ $^ $(LDFLAGS)
+
+$(TARGET11): $(OBJ_FILES) test/test_committed_purge.o
+	$(CXX) $(CFLAGS) -o $@ $^ $(LDFLAGS)
+
+$(TARGET12): $(OBJ_FILES) test/test_limit_offset.o
+	$(CXX) $(CFLAGS) -o $@ $^ $(LDFLAGS)
+
+$(TARGET13): $(OBJ_FILES) test/test_order_by.o
+	$(CXX) $(CFLAGS) -o $@ $^ $(LDFLAGS)
+
+$(TARGET14): $(OBJ_FILES) test/test_group_by.o
+	$(CXX) $(CFLAGS) -o $@ $^ $(LDFLAGS)
+
+$(TARGET15): $(OBJ_FILES) test/test_join.o
+	$(CXX) $(CFLAGS) -o $@ $^ $(LDFLAGS)
+
+$(TARGET16): $(OBJ_FILES) test/test_tpcc.o
+	$(CXX) $(CFLAGS) -o $@ $^ $(LDFLAGS)
+
+# Interactive shell executable
+$(SHELL_TARGET): $(OBJ_FILES) interactive_shell.o
+	$(CXX) $(CFLAGS) -o $@ $^ $(LDFLAGS)
+
+%.o: %.cpp
+	$(CXX) $(CFLAGS) -c $< -o $@
+
+%.o: %.cc
+	$(CXX) $(CFLAGS) -c $< -o $@
+
+# Test object files
+test/%.o: test/%.cpp
+	$(CXX) $(CFLAGS) -c $< -o $@
+
+clean:
+	rm -f $(OBJ_FILES) test/*.o interactive_shell.o $(TARGET) $(TARGET2) $(TARGET3) $(TARGET4) $(TARGET5) $(TARGET6) $(TARGET7) $(TARGET8) $(TARGET9) $(TARGET10) $(TARGET11) $(TARGET12) $(TARGET13) $(TARGET14) $(TARGET15) $(TARGET16) $(SHELL_TARGET)
+
+.PHONY: all clean

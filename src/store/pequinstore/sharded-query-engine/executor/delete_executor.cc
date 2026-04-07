@@ -78,10 +78,12 @@ ExecutionResult DeleteExecutor::Execute(const QueryContext& context) {
       // For now, assume validation happened earlier
       
       try {
-        // Reuse INSERT logic: InsertRow with is_purge=true
+        // Reuse INSERT logic: InsertRow with is_purge=true and transaction metadata
         auto* result_row = table_entry->InsertRow(
             std::move(existing_row_values), version_id, 
-            is_committed, true, true);  // is_purge=true, is_deleted=true
+            is_committed, true, true,  // is_purge=true, is_deleted=true
+            context.GetTxnDigest(), context.IsForceMaterialized(),
+            context.GetCommitProof());
         if (result_row) {
           deleted_count++;
         }
@@ -92,11 +94,13 @@ ExecutionResult DeleteExecutor::Execute(const QueryContext& context) {
       // NORMAL DELETE LOGIC: Not a purge operation
       // Skip already deleted rows (would have been filtered by SELECT if using index)
       
-      // Reuse INSERT logic: InsertRow with is_deleted=true
+      // Reuse INSERT logic: InsertRow with is_deleted=true and transaction metadata
       try {
         auto* result_row = table_entry->InsertRow(
             std::move(existing_row_values), version_id, 
-            is_committed, false, true);  // is_purge=false, is_deleted=true
+            is_committed, false, true,  // is_purge=false, is_deleted=true
+            context.GetTxnDigest(), context.IsForceMaterialized(),
+            context.GetCommitProof());
         if (result_row) {
           deleted_count++;
         }

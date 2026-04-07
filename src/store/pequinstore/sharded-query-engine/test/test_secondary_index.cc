@@ -71,7 +71,7 @@ int main() {
     for (const auto& [name, idx] : indexes) {
       std::cout << "  - " << name << std::endl;
     }
-    AssertTrue(indexes.size() == 1, "Should have 1 index after creating idx_department");
+    AssertTrue(indexes.size() == 2, "Should have 2 indices (pk and idx_department) after creating idx_department");
   }
 
   // Test 4: CREATE INDEX on salary
@@ -85,7 +85,7 @@ int main() {
   {
     const auto& indexes = table_entry->GetAllIndexes();
     std::cout << "\nTotal indexes: " << indexes.size() << std::endl;
-    AssertTrue(indexes.size() == 2, "Should have 2 indexes after creating idx_salary");
+    AssertTrue(indexes.size() == 3, "Should have 3 indices (pk & idx_dept & idx_salary) after creating idx_salary");
   }
 
   // Test 5: CREATE composite INDEX
@@ -99,7 +99,7 @@ int main() {
   {
     const auto& indexes = table_entry->GetAllIndexes();
     std::cout << "\nTotal indexes: " << indexes.size() << std::endl;
-    AssertTrue(indexes.size() == 3, "Should have 3 indexes after creating composite index");
+    AssertTrue(indexes.size() == 4, "Should have 4 indexes after creating composite index");
   }
 
   // Test 6: INSERT more data and verify index updates

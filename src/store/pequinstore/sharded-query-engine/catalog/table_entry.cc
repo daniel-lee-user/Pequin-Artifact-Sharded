@@ -24,7 +24,7 @@ bool TableEntry::CreateIndex(const std::string& index_name, const std::vector<ui
   // Populate index with existing data from all rows
   // Use the current version timestamp to see all rows visible at index creation time
   int row_count = 0;
-  table_->ForEachRow(current_version, [&](const std::string& primary_key, const storage::Row* row) {
+  table_->ForEachRow(current_version, [&](const std::string& primary_key, std::shared_ptr<const storage::Row> row) {
     row_count++;
     if (row && !row->IsDeleted()) {
       // Build index key from the indexed columns
@@ -88,7 +88,10 @@ index::OrderedMapIndex* TableEntry::SelectBestIndex(const std::vector<uint32_t>&
   return best_index;
 }
 
-storage::Row* TableEntry::InsertRow(std::vector<type::Value>&& values, const VersionId& vid, bool committed, bool is_purge, bool is_deleted) {
+storage::Row* TableEntry::InsertRow(std::vector<type::Value>&& values, const VersionId& vid, 
+                                    bool committed, bool is_purge, bool is_deleted,
+                                    const std::string& txn_digest, bool force_materialized,
+                                    std::shared_ptr<const pequinstore::proto::CommittedProof> commit_proof) {
   // First, update all secondary indexes with the values (before moving them)
   // IMPORTANT: Skip index updates for purged rows - they should be invisible to indexes
   std::string primary_key = storage::SerializeKey(values, schema_.get(), primary_key_cols_);
@@ -111,8 +114,9 @@ storage::Row* TableEntry::InsertRow(std::vector<type::Value>&& values, const Ver
     }
   }
   
-  // Insert into table (this moves the values)
-  auto* row = table_->Insert(primary_key, std::move(values), vid, committed, is_purge, is_deleted);
+  // Insert into table (this moves the values) with transaction metadata
+  auto* row = table_->Insert(primary_key, std::move(values), vid, committed, is_purge, is_deleted,
+                              txn_digest, force_materialized, std::move(commit_proof));
   
   return row;
 }

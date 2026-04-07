@@ -18,29 +18,419 @@ std::unique_ptr<planner::AbstractPlan> StatementTranslator::TranslateSelect(cons
   if (!stmt) return nullptr;
   
   if (!stmt->fromTable) {
-    std::cerr << "Error: SELECT statement must have a FROM clause" << std::endl;
+    Warning("Error: SELECT statement must have a FROM clause");
     return nullptr;
   }
 
-  // Check if this is a JOIN query
+  // Check if this is an explicit JOIN query.
   if (stmt->fromTable->join) {
-    // Parse WHERE clause for JOINs
+    auto* join = stmt->fromTable->join;
+
+    planner::JoinType join_type;
+    bool supported_join_type = true;
+    switch (join->type) {
+      case hsql::kJoinInner: join_type = planner::JoinType::INNER; break;
+      case hsql::kJoinLeft:  join_type = planner::JoinType::LEFT;  break;
+      case hsql::kJoinRight: join_type = planner::JoinType::RIGHT; break;
+      case hsql::kJoinFull:  join_type = planner::JoinType::FULL;  break;
+      default:
+        supported_join_type = false;
+        break;
+    }
+
+    // Route explicit JOIN with simple table refs through decomposition path
+    // for INNER/LEFT/RIGHT/FULL. Other join forms keep legacy behavior.
+    bool can_decompose =
+        supported_join_type &&
+        join->left && join->left->type == hsql::kTableName && join->left->name &&
+        join->right && join->right->type == hsql::kTableName && join->right->name;
+
+    if (!can_decompose) {
+      std::unique_ptr<planner::PredicateExpression> where_predicate;
+      if (stmt->whereClause) {
+        where_predicate = BuildPredicateExpression(stmt->whereClause);
+        if (!where_predicate) {
+          Warning("Error: Failed to build WHERE predicate for JOIN");
+          return nullptr;
+        }
+      }
+      auto join_plan = PlanJoinIfNeeded(nullptr, stmt, std::move(where_predicate));
+      if (!join_plan) {
+        Warning("Error: Failed to create JOIN plan");
+        return nullptr;
+      }
+      auto grouped_plan = WrapWithGroupByIfNeeded(std::move(join_plan), stmt);
+      auto ordered_plan = WrapWithOrderByIfNeeded(std::move(grouped_plan), stmt);
+      return WrapWithLimitIfNeeded(std::move(ordered_plan), stmt);
+    }
+
+    std::string left_table = join->left->name;
+    std::string right_table = join->right->name;
+
+    std::unique_ptr<planner::PredicateExpression> on_predicate;
+    if (join->condition) {
+      on_predicate = BuildPredicateExpression(join->condition);
+      if (!on_predicate) {
+        Warning("Error: Failed to build JOIN ON predicate");
+        return nullptr;
+      }
+    }
+
     std::unique_ptr<planner::PredicateExpression> where_predicate;
     if (stmt->whereClause) {
       where_predicate = BuildPredicateExpression(stmt->whereClause);
       if (!where_predicate) {
-        std::cerr << "Error: Failed to build WHERE predicate for JOIN" << std::endl;
+        Warning("Error: Failed to build WHERE predicate for JOIN");
         return nullptr;
       }
     }
-    
-    // Handle JOIN queries
-    auto join_plan = PlanJoinIfNeeded(nullptr, stmt, std::move(where_predicate));
-    if (!join_plan) {
-      std::cerr << "Error: Failed to create JOIN plan" << std::endl;
+
+    // INNER JOIN: decompose ON + WHERE together.
+    // OUTER JOINs: decompose ON only (WHERE must remain post-join to preserve semantics).
+    std::unique_ptr<planner::PredicateExpression> decompose_predicate;
+    std::unique_ptr<planner::PredicateExpression> join_predicate;
+    std::unique_ptr<planner::PredicateExpression> where_for_join_plan;
+    if (join_type == planner::JoinType::INNER) {
+      if (on_predicate && where_predicate) {
+        decompose_predicate = std::make_unique<planner::BinaryLogicalExpression>(
+            planner::PredicateExprType::LOGICAL_AND,
+            std::move(on_predicate), std::move(where_predicate));
+      } else if (on_predicate) {
+        decompose_predicate = std::move(on_predicate);
+      } else {
+        decompose_predicate = std::move(where_predicate);
+      }
+      join_predicate = decompose_predicate ? decompose_predicate->Clone() : nullptr;
+      where_for_join_plan = nullptr;
+    } else {
+      decompose_predicate = on_predicate ? on_predicate->Clone() : nullptr;
+      join_predicate = std::move(on_predicate);      // ON only
+      where_for_join_plan = std::move(where_predicate);  // preserve post-join WHERE
+    }
+
+    const catalog::TableSchema* left_schema = nullptr;
+    const catalog::TableSchema* right_schema = nullptr;
+    if (catalog_) {
+      auto* le = catalog_->GetTable(left_table);
+      auto* re = catalog_->GetTable(right_table);
+      if (le) left_schema = le->GetSchema();
+      if (re) right_schema = re->GetSchema();
+    }
+
+    std::vector<std::unique_ptr<planner::PredicateExpression>> left_parts, right_parts, residual_parts;
+    std::vector<planner::JoinKeyPair> join_keys;
+
+    if (decompose_predicate && left_schema && right_schema) {
+      DecomposeJoinPredicate(decompose_predicate.get(),
+                             left_schema, right_schema,
+                             left_table, right_table,
+                             left_parts, right_parts, join_keys, residual_parts);
+
+      // Outer-join safety for ON pushdown:
+      // LEFT JOIN: cannot push left-only ON filters to left child.
+      // RIGHT JOIN: cannot push right-only ON filters to right child.
+      // FULL JOIN: do not push single-table ON filters.
+      if (join_type == planner::JoinType::LEFT) {
+        left_parts.clear();
+      } else if (join_type == planner::JoinType::RIGHT) {
+        right_parts.clear();
+      } else if (join_type == planner::JoinType::FULL) {
+        left_parts.clear();
+        right_parts.clear();
+      }
+    }
+
+    std::vector<std::string> left_proj_cols, right_proj_cols;
+    auto collect_pred_cols = [&](const planner::PredicateExpression* pred,
+                                 const catalog::TableSchema* schema,
+                                 std::unordered_set<std::string>& cols) {
+      if (!pred || !schema) return;
+      std::vector<std::string> extracted;
+      ExtractPredicateColumns(pred, extracted);
+      for (const auto& c : extracted) {
+        if (schema->GetColumnIndex(c) >= 0) cols.insert(c);
+      }
+    };
+
+    std::unordered_set<std::string> left_needed, right_needed;
+    if (stmt->selectList) {
+      for (auto* expr : *stmt->selectList) {
+        if (expr->type == hsql::kExprStar) {
+          left_needed.clear();
+          right_needed.clear();
+          break;
+        }
+        const char* col_name = nullptr;
+        if (expr->type == hsql::kExprColumnRef) col_name = expr->name;
+        else if (expr->type == hsql::kExprFunctionRef && expr->exprList && !expr->exprList->empty()) {
+          auto* arg = expr->exprList->at(0);
+          if (arg->type == hsql::kExprColumnRef) col_name = arg->name;
+        }
+        if (col_name && left_schema && left_schema->GetColumnIndex(col_name) >= 0)
+          left_needed.insert(col_name);
+        if (col_name && right_schema && right_schema->GetColumnIndex(col_name) >= 0)
+          right_needed.insert(col_name);
+      }
+    }
+
+    for (const auto& kp : join_keys) {
+      if (!kp.left_column.empty()) left_needed.insert(kp.left_column);
+      if (!kp.right_column.empty()) right_needed.insert(kp.right_column);
+    }
+
+    for (const auto& rp : residual_parts) {
+      collect_pred_cols(rp.get(), left_schema, left_needed);
+      collect_pred_cols(rp.get(), right_schema, right_needed);
+    }
+
+    if (stmt->groupBy && stmt->groupBy->columns) {
+      for (auto* ge : *stmt->groupBy->columns) {
+        if (ge->type == hsql::kExprColumnRef && ge->name) {
+          if (left_schema && left_schema->GetColumnIndex(ge->name) >= 0) left_needed.insert(ge->name);
+          if (right_schema && right_schema->GetColumnIndex(ge->name) >= 0) right_needed.insert(ge->name);
+        }
+      }
+    }
+    if (stmt->order) {
+      for (auto* od : *stmt->order) {
+        if (od->expr && od->expr->type == hsql::kExprColumnRef && od->expr->name) {
+          if (left_schema && left_schema->GetColumnIndex(od->expr->name) >= 0) left_needed.insert(od->expr->name);
+          if (right_schema && right_schema->GetColumnIndex(od->expr->name) >= 0) right_needed.insert(od->expr->name);
+        }
+      }
+    }
+
+    bool select_star = false;
+    if (stmt->selectList) {
+      for (auto* expr : *stmt->selectList) {
+        if (expr->type == hsql::kExprStar) { select_star = true; break; }
+      }
+    }
+    if (!select_star) {
+      left_proj_cols.assign(left_needed.begin(), left_needed.end());
+      right_proj_cols.assign(right_needed.begin(), right_needed.end());
+    }
+
+    auto left_filter = CombineWithAnd(left_parts);
+    auto right_filter = CombineWithAnd(right_parts);
+
+    std::unique_ptr<planner::AbstractPlan> left_scan_plan;
+    std::unique_ptr<planner::AbstractPlan> right_scan_plan;
+    if (catalog_) {
+      left_scan_plan = ScanPlanFactory::CreateScanPlan(
+          catalog_, left_table, left_filter ? left_filter->Clone() : nullptr,
+          left_proj_cols, {}, decompose_predicate.get(), left_probe_nlj_threshold_);
+      right_scan_plan = ScanPlanFactory::CreateScanPlan(
+          catalog_, right_table, right_filter ? right_filter->Clone() : nullptr,
+          right_proj_cols, {}, decompose_predicate.get(), left_probe_nlj_threshold_);
+    }
+
+    std::vector<std::unique_ptr<planner::AbstractPlan>> children;
+    auto join_plan = std::make_unique<planner::JoinPlan>(
+      join_type,
+        "", "",
+        left_table,
+        right_table,
+      std::move(join_predicate),
+        std::move(children),
+      std::move(where_for_join_plan));
+
+    if (left_scan_plan) join_plan->SetLeftChildPlan(std::move(left_scan_plan));
+    if (right_scan_plan) join_plan->SetRightChildPlan(std::move(right_scan_plan));
+    join_plan->SetLeftFilterPredicate(std::move(left_filter));
+    join_plan->SetRightFilterPredicate(std::move(right_filter));
+    join_plan->SetJoinKeys(std::move(join_keys));
+    join_plan->SetResidualPredicate(CombineWithAnd(residual_parts));
+
+    auto grouped_plan = WrapWithGroupByIfNeeded(std::move(join_plan), stmt);
+    auto ordered_plan = WrapWithOrderByIfNeeded(std::move(grouped_plan), stmt);
+    return WrapWithLimitIfNeeded(std::move(ordered_plan), stmt);
+  }
+
+  // Handle cross-product (comma-separated tables in FROM clause):
+  //   FROM table1, table2  →  INNER JOIN with all WHERE conditions
+  if (stmt->fromTable->type == hsql::kTableCrossProduct && stmt->fromTable->list) {
+    auto* table_list = stmt->fromTable->list;
+    if (table_list->size() < 2) {
+      Warning("Error: Cross-product requires at least 2 tables");
       return nullptr;
     }
-    
+    if (table_list->size() > 2) {
+      Warning("Error: Cross-product with more than 2 tables not yet supported");
+      return nullptr;
+    }
+
+    // Extract the two table names
+    auto* left_ref  = (*table_list)[0];
+    auto* right_ref = (*table_list)[1];
+    if (!left_ref || left_ref->type != hsql::kTableName || !left_ref->name ||
+        !right_ref || right_ref->type != hsql::kTableName || !right_ref->name) {
+      Warning("Error: Cross-product tables must be simple table references");
+      return nullptr;
+    }
+    std::string left_table  = left_ref->name;
+    std::string right_table = right_ref->name;
+
+    // Build the entire WHERE clause as a predicate tree first.
+    std::unique_ptr<planner::PredicateExpression> where_predicate;
+    if (stmt->whereClause) {
+      where_predicate = BuildPredicateExpression(stmt->whereClause);
+      if (!where_predicate) {
+        Warning("Error: Failed to build WHERE predicate for cross-product");
+        return nullptr;
+      }
+    }
+
+    // --- Predicate pushdown + hash-join key extraction ---
+    // We need the schemas to classify columns → look them up in the catalog.
+    const catalog::TableSchema* left_schema  = nullptr;
+    const catalog::TableSchema* right_schema = nullptr;
+    if (catalog_) {
+      auto* le = catalog_->GetTable(left_table);
+      auto* re = catalog_->GetTable(right_table);
+      if (le) left_schema  = le->GetSchema();
+      if (re) right_schema = re->GetSchema();
+    }
+
+    std::vector<std::unique_ptr<planner::PredicateExpression>> left_parts, right_parts, residual_parts;
+    std::vector<planner::JoinKeyPair> join_keys;
+
+    if (where_predicate && left_schema && right_schema) {
+      DecomposeJoinPredicate(where_predicate.get(),
+                             left_schema, right_schema,
+                             left_table, right_table,
+                             left_parts, right_parts, join_keys, residual_parts);
+    }
+
+    // ----------------------------------------------------------------
+    // Build column projection lists for each table.
+    // Only columns needed for: join keys, residual predicate, and final
+    // SELECT output are projected from each child scan.
+    // ----------------------------------------------------------------
+    std::vector<std::string> left_proj_cols, right_proj_cols;
+    // Helper: collect columns referenced in a predicate for one table
+    auto collect_pred_cols = [&](const planner::PredicateExpression* pred,
+                                  const catalog::TableSchema* schema,
+                                  std::unordered_set<std::string>& cols) {
+      if (!pred || !schema) return;
+      std::vector<std::string> extracted;
+      ExtractPredicateColumns(pred, extracted);
+      for (const auto& c : extracted) {
+        if (schema->GetColumnIndex(c) >= 0) cols.insert(c);
+      }
+    };
+
+    // Seed from SELECT list
+    std::unordered_set<std::string> left_needed, right_needed;
+    if (stmt->selectList) {
+      for (auto* expr : *stmt->selectList) {
+        if (expr->type == hsql::kExprStar) {
+          // SELECT * — need all columns; leave projection empty (= all)
+          left_needed.clear();
+          right_needed.clear();
+          break;
+        }
+        const char* col_name = nullptr;
+        if (expr->type == hsql::kExprColumnRef) col_name = expr->name;
+        else if (expr->type == hsql::kExprFunctionRef && expr->exprList && !expr->exprList->empty()) {
+          auto* arg = expr->exprList->at(0);
+          if (arg->type == hsql::kExprColumnRef) col_name = arg->name;
+        }
+        if (col_name && left_schema && left_schema->GetColumnIndex(col_name) >= 0)
+          left_needed.insert(col_name);
+        if (col_name && right_schema && right_schema->GetColumnIndex(col_name) >= 0)
+          right_needed.insert(col_name);
+      }
+    }
+
+    // Add join key columns
+    for (const auto& kp : join_keys) {
+      if (!kp.left_column.empty())  left_needed.insert(kp.left_column);
+      if (!kp.right_column.empty()) right_needed.insert(kp.right_column);
+    }
+
+    // Add columns from residual cross-table predicate
+    for (const auto& rp : residual_parts) {
+      collect_pred_cols(rp.get(), left_schema, left_needed);
+      collect_pred_cols(rp.get(), right_schema, right_needed);
+    }
+
+    // Add GROUP BY / ORDER BY columns
+    if (stmt->groupBy && stmt->groupBy->columns) {
+      for (auto* ge : *stmt->groupBy->columns) {
+        if (ge->type == hsql::kExprColumnRef && ge->name) {
+          if (left_schema && left_schema->GetColumnIndex(ge->name) >= 0) left_needed.insert(ge->name);
+          if (right_schema && right_schema->GetColumnIndex(ge->name) >= 0) right_needed.insert(ge->name);
+        }
+      }
+    }
+    if (stmt->order) {
+      for (auto* od : *stmt->order) {
+        if (od->expr && od->expr->type == hsql::kExprColumnRef && od->expr->name) {
+          if (left_schema && left_schema->GetColumnIndex(od->expr->name) >= 0) left_needed.insert(od->expr->name);
+          if (right_schema && right_schema->GetColumnIndex(od->expr->name) >= 0) right_needed.insert(od->expr->name);
+        }
+      }
+    }
+
+    // If any SELECT * was encountered, leave projections empty (= all columns).
+    // Otherwise convert sets to vectors.
+    bool select_star = false;
+    if (stmt->selectList) {
+      for (auto* expr : *stmt->selectList) {
+        if (expr->type == hsql::kExprStar) { select_star = true; break; }
+      }
+    }
+    if (!select_star) {
+      left_proj_cols.assign(left_needed.begin(), left_needed.end());
+      right_proj_cols.assign(right_needed.begin(), right_needed.end());
+    }
+
+    // ----------------------------------------------------------------
+    // Create child scan plans for left and right tables with pushed-
+    // down single-table predicates and column projections.
+    // ----------------------------------------------------------------
+    auto left_filter  = CombineWithAnd(left_parts);
+    auto right_filter = CombineWithAnd(right_parts);
+
+    std::unique_ptr<planner::AbstractPlan> left_scan_plan;
+    std::unique_ptr<planner::AbstractPlan> right_scan_plan;
+
+    if (catalog_) {
+      left_scan_plan = ScanPlanFactory::CreateScanPlan(
+          catalog_, left_table, left_filter ? left_filter->Clone() : nullptr,
+          left_proj_cols, {}, where_predicate.get(), left_probe_nlj_threshold_);
+      right_scan_plan = ScanPlanFactory::CreateScanPlan(
+          catalog_, right_table, right_filter ? right_filter->Clone() : nullptr,
+          right_proj_cols, {}, where_predicate.get(), left_probe_nlj_threshold_);
+    }
+
+    // ----------------------------------------------------------------
+    // Create the JoinPlan with child scan plans
+    // ----------------------------------------------------------------
+    std::vector<std::unique_ptr<planner::AbstractPlan>> children;
+    auto join_plan = std::make_unique<planner::JoinPlan>(
+        planner::JoinType::INNER,
+        "",  // no explicit left join col
+        "",  // no explicit right join col
+        left_table,
+        right_table,
+        nullptr,                       // no ON predicate — cross product
+        std::move(children),
+        std::move(where_predicate));   // WHERE kept as full fallback
+
+    // Attach child scan plans (with predicates + column projections)
+    if (left_scan_plan)  join_plan->SetLeftChildPlan(std::move(left_scan_plan));
+    if (right_scan_plan) join_plan->SetRightChildPlan(std::move(right_scan_plan));
+
+    // Attach legacy inline filters as backup (used if child plans fail)
+    join_plan->SetLeftFilterPredicate(std::move(left_filter));
+    join_plan->SetRightFilterPredicate(std::move(right_filter));
+
+    // Attach join keys and residual for hash/merge join
+    join_plan->SetJoinKeys(std::move(join_keys));
+    join_plan->SetResidualPredicate(CombineWithAnd(residual_parts));
+
     // Wrap in GROUP BY, ORDER BY, then LIMIT
     auto grouped_plan = WrapWithGroupByIfNeeded(std::move(join_plan), stmt);
     auto ordered_plan = WrapWithOrderByIfNeeded(std::move(grouped_plan), stmt);
@@ -52,12 +442,12 @@ std::unique_ptr<planner::AbstractPlan> StatementTranslator::TranslateSelect(cons
   if (stmt->fromTable->type == hsql::kTableName) {
     table_name = stmt->fromTable->name ? stmt->fromTable->name : "";
   } else {
-    std::cerr << "Error: Only simple table references supported in FROM clause" << std::endl;
+    Warning("Error: Only simple table references supported in FROM clause");
     return nullptr;
   }
 
   if (table_name.empty()) {
-    std::cerr << "Error: Table name is empty in SELECT" << std::endl;
+    Warning("Error: Table name is empty in SELECT");
     return nullptr;
   }
 
@@ -85,7 +475,7 @@ std::unique_ptr<planner::AbstractPlan> StatementTranslator::TranslateSelect(cons
           // COUNT(*) doesn't add to projection_columns
         }
       } else {
-        std::cerr << "Error: Unsupported expression type in SELECT list" << std::endl;
+        Warning("Error: Unsupported expression type in SELECT list");
         return nullptr;
       }
     }
@@ -98,7 +488,7 @@ std::unique_ptr<planner::AbstractPlan> StatementTranslator::TranslateSelect(cons
   if (stmt->whereClause) {
     predicate_expr = BuildPredicateExpression(stmt->whereClause);
     if (!predicate_expr) {
-      std::cerr << "Error: Failed to build predicate expression from WHERE clause" << std::endl;
+      Warning("Error: Failed to build predicate expression from WHERE clause");
       return nullptr;
     }
   }
@@ -109,7 +499,9 @@ std::unique_ptr<planner::AbstractPlan> StatementTranslator::TranslateSelect(cons
       std::move(table_name),
       std::move(predicate_expr),
       std::move(projection_columns),
-      std::move(children));
+      std::move(children),
+      nullptr,
+      left_probe_nlj_threshold_);
   
   // Wrap in GROUP BY, ORDER BY, then LIMIT
   auto grouped_plan = WrapWithGroupByIfNeeded(std::move(scan_plan), stmt);
@@ -127,7 +519,7 @@ std::unique_ptr<planner::AbstractPlan> StatementTranslator::PlanJoinIfNeeded(std
   if (join->condition) {
     predicate_expr = BuildPredicateExpression(join->condition);
     if (!predicate_expr) {
-      std::cerr << "Error: Failed to build predicate expression from JOIN on clause" << std::endl;
+      Warning("Error: Failed to build predicate expression from JOIN on clause");
       return plan;
     }
   }
@@ -212,7 +604,7 @@ std::unique_ptr<planner::AbstractPlan> StatementTranslator::PlanJoinIfNeeded(std
           std::move(where_predicate));
     case hsql::kJoinNatural:
       // Natural join - TODO: automatically match columns with same name
-      std::cerr << "Warning: NATURAL JOIN not yet implemented" << std::endl;
+      Warning("NATURAL JOIN not yet implemented");
       return nullptr;
   }
   return nullptr;
@@ -236,7 +628,7 @@ std::unique_ptr<planner::AbstractPlan> StatementTranslator::WrapWithLimitIfNeede
     if (stmt->limit->limit->type == hsql::kExprLiteralInt) {
       limit_value = static_cast<uint64_t>(stmt->limit->limit->ival);
     } else {
-      std::cerr << "Error: LIMIT must be an integer literal" << std::endl;
+      Warning("Error: LIMIT must be an integer literal");
       return nullptr;
     }
   }
@@ -246,9 +638,17 @@ std::unique_ptr<planner::AbstractPlan> StatementTranslator::WrapWithLimitIfNeede
     if (stmt->limit->offset->type == hsql::kExprLiteralInt) {
       offset_value = static_cast<uint64_t>(stmt->limit->offset->ival);
     } else {
-      std::cerr << "Error: OFFSET must be an integer literal" << std::endl;
+      Warning("Error: OFFSET must be an integer literal");
       return nullptr;
     }
+  }
+
+  // Top-N rewrite: fuse ORDER BY + LIMIT/OFFSET into ORDER BY node.
+  // This enables executor partial-sort instead of full-sort + separate LIMIT.
+  if (plan && plan->GetType() == planner::PlanType::OrderBy) {
+    auto* order_by_plan = static_cast<planner::OrderByPlan*>(plan.get());
+    order_by_plan->SetTopN(limit_value, offset_value);
+    return plan;
   }
 
   // Create LimitPlan wrapping the scan plan
@@ -272,19 +672,19 @@ std::unique_ptr<planner::AbstractPlan> StatementTranslator::WrapWithOrderByIfNee
   
   for (const auto* order_desc : *stmt->order) {
     if (!order_desc || !order_desc->expr) {
-      std::cerr << "Error: Invalid ORDER BY expression" << std::endl;
+      Warning("Error: Invalid ORDER BY expression");
       return nullptr;
     }
     
     // Only support column references for now
     if (order_desc->expr->type != hsql::kExprColumnRef) {
-      std::cerr << "Error: ORDER BY only supports column references currently" << std::endl;
+      Warning("Error: ORDER BY only supports column references currently");
       return nullptr;
     }
     
     std::string column_name = order_desc->expr->name ? order_desc->expr->name : "";
     if (column_name.empty()) {
-      std::cerr << "Error: Empty column name in ORDER BY" << std::endl;
+      Warning("Error: Empty column name in ORDER BY");
       return nullptr;
     }
     
@@ -334,7 +734,7 @@ std::unique_ptr<planner::AbstractPlan> StatementTranslator::WrapWithGroupByIfNee
         // Check if it's a supported aggregate function
         if (func_name != "COUNT" && func_name != "SUM" && func_name != "AVG" && 
             func_name != "MIN" && func_name != "MAX") {
-          std::cerr << "Error: Unsupported aggregate function: " << func_name << std::endl;
+          Warning("Error: Unsupported aggregate function: %s", func_name.c_str());
           return nullptr;
         }
         
@@ -350,11 +750,12 @@ std::unique_ptr<planner::AbstractPlan> StatementTranslator::WrapWithGroupByIfNee
         }
         
         if (col_name.empty() && func_name != "COUNT") {
-          std::cerr << "Error: Aggregate function must have a column argument" << std::endl;
+          Warning("Error: Aggregate function must have a column argument");
           return nullptr;
         }
         
-        aggregates.push_back({func_name, col_name});
+        bool is_distinct = expr->distinct;
+        aggregates.push_back({func_name, col_name, is_distinct});
         
       } else if (expr->type == hsql::kExprColumnRef) {
         if (expr->name) {
@@ -363,7 +764,7 @@ std::unique_ptr<planner::AbstractPlan> StatementTranslator::WrapWithGroupByIfNee
       } else if (expr->type == hsql::kExprStar) {
         // SELECT * with aggregates is not allowed
         if (has_aggregates || has_group_by) {
-          std::cerr << "Error: Cannot use SELECT * with GROUP BY or aggregate functions" << std::endl;
+          Warning("Error: Cannot use SELECT * with GROUP BY or aggregate functions");
           return nullptr;
         }
       }
@@ -378,7 +779,7 @@ std::unique_ptr<planner::AbstractPlan> StatementTranslator::WrapWithGroupByIfNee
         group_by_columns.push_back(col_name);
         group_by_set.insert(col_name);
       } else {
-        std::cerr << "Error: GROUP BY only supports column references" << std::endl;
+        Warning("Error: GROUP BY only supports column references");
         return nullptr;
       }
     }
@@ -393,7 +794,7 @@ std::unique_ptr<planner::AbstractPlan> StatementTranslator::WrapWithGroupByIfNee
         // Column is not in GROUP BY, so it must be in an aggregate function
         // This is implicitly enforced by our parsing above (aggregates are separate from selected_columns)
         // But if we have GROUP BY without putting all non-aggregate columns in it, that's an error
-        std::cerr << "Error: Column '" << col << "' must appear in the GROUP BY clause or be used in an aggregate function" << std::endl;
+        Warning("Error: Column '%s' must appear in the GROUP BY clause or be used in an aggregate function", col.c_str());
         return nullptr;
       }
     }

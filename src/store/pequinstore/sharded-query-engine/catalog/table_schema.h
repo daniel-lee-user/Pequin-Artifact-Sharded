@@ -34,6 +34,12 @@ class TableSchema {
         }
         return -1;
     }
+    std::string GetColumnName(int index) const {
+        if(index < 0 || index >= columns_.size()) {
+            return "";
+        }
+        return columns_[index].name;
+    }
 
     std::string ToString() const;
 

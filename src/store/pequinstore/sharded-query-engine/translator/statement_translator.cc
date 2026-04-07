@@ -1,9 +1,67 @@
 #include "statement_translator.h"
+#include "../type/value_factory.h"
+#include "lib/message.h"
+#include <iostream>
 
 namespace sharddb {
 namespace parser {
 
 using namespace hsql;
+
+// ---------------------------------------------------------------------------
+// ExprToValue — shared by DML translator and predicate builder
+// ---------------------------------------------------------------------------
+type::Value StatementTranslator::ExprToValue(const hsql::Expr* expr) {
+  using namespace type;
+
+  if (!expr) {
+    return Value(TypeId::INTEGER, 0);
+  }
+
+  switch (expr->type) {
+    case hsql::kExprLiteralInt:
+      // Use BigInt for values that don't fit in a signed 32-bit integer
+      if (expr->ival > INT32_MAX || expr->ival < INT32_MIN) {
+        return ValueFactory::GetBigIntValue(expr->ival);
+      }
+      return ValueFactory::GetIntegerValue(static_cast<int32_t>(expr->ival));
+
+    case hsql::kExprLiteralFloat:
+      return ValueFactory::GetDecimalValue(expr->fval);
+
+    case hsql::kExprLiteralString:
+      if (expr->name) {
+        return ValueFactory::GetVarcharValue(std::string(expr->name));
+      }
+      return ValueFactory::GetNullValueByType(TypeId::VARCHAR);
+
+    case hsql::kExprLiteralNull:
+      return ValueFactory::GetNullValueByType(TypeId::INTEGER);
+
+    case hsql::kExprOperator:
+      // Handle unary minus for negative literals (e.g., -1000, -3.14)
+      if (expr->opType == hsql::kOpUnaryMinus && expr->expr) {
+        type::Value child = ExprToValue(expr->expr);
+        switch (child.GetTypeId()) {
+          case TypeId::INTEGER:
+            return ValueFactory::GetIntegerValue(-child.GetAs<int32_t>());
+          case TypeId::BIGINT:
+            return ValueFactory::GetBigIntValue(-child.GetAs<int64_t>());
+          case TypeId::DECIMAL:
+            return ValueFactory::GetDecimalValue(-child.GetAs<double>());
+          default:
+            Warning("Unary minus applied to non-numeric type, treating as NULL INTEGER");
+            return ValueFactory::GetNullValueByType(TypeId::INTEGER);
+        }
+      }
+      Warning("Unsupported operator expression, treating as NULL INTEGER");
+      return ValueFactory::GetNullValueByType(TypeId::INTEGER);
+
+    default:
+      Warning("Unsupported expression type %d, treating as NULL INTEGER", static_cast<int>(expr->type));
+      return ValueFactory::GetNullValueByType(TypeId::INTEGER);
+  }
+}
 
 std::unique_ptr<planner::AbstractPlan> StatementTranslator::Translate(
     const SQLStatement* stmt, const VersionId& version_id) {

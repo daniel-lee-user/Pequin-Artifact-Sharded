@@ -181,6 +181,8 @@ class IndicusCodebase(ExperimentCodebase):
                 client_command += " --pequin_query_compress_optimistic_txid=%s" % str(config['replication_protocol_settings']['query_compress_optimistic_txid']).lower()
             if 'query_merge_active_at_client' in config['replication_protocol_settings']:
                 client_command += " --pequin_query_merge_active_at_client=%s" % str(config['replication_protocol_settings']['query_merge_active_at_client']).lower()
+            if 'use_reflexive_query' in config['replication_protocol_settings']:
+                client_command += " --use_reflexive_query=%s" % str(config['replication_protocol_settings']['use_reflexive_query']).lower()
             
               ## SemanticCC settings
             if 'use_semantic_cc' in config['replication_protocol_settings']:
@@ -593,6 +595,18 @@ class IndicusCodebase(ExperimentCodebase):
             ## Disable prepare visibility for Pesto   
             if 'disable_prepare_visibility' in config['replication_protocol_settings']:
                 replica_command += ' --pequin_disable_prepare_visibility=%s' % (str(config['replication_protocol_settings']['disable_prepare_visibility']).lower())
+            
+            ## Sharded DB settings:
+            if 'use_sharded_db' in config['replication_protocol_settings']:
+                replica_command += " --use_sharded_db=%s" % str(config['replication_protocol_settings']['use_sharded_db']).lower()
+            if 'enable_query_profiling' in config['replication_protocol_settings']:
+                replica_command += " --pequin_enable_query_profiling=%s" % str(config['replication_protocol_settings']['enable_query_profiling']).lower()
+            if 'query_profiling_report_every' in config['replication_protocol_settings']:
+                replica_command += " --pequin_query_profiling_report_every %d" % config['replication_protocol_settings']['query_profiling_report_every']
+            if 'query_profiling_slow_threshold_us' in config['replication_protocol_settings']:
+                replica_command += " --pequin_query_profiling_slow_threshold_us %d" % config['replication_protocol_settings']['query_profiling_slow_threshold_us']
+            if 'left_join_threshold' in config['replication_protocol_settings']:
+                replica_command += " --pequin_left_join_threshold %d" % config['replication_protocol_settings']['left_join_threshold']
 
         if config['replication_protocol'] == 'crdb':
             if 'sign_messages' in config['replication_protocol_settings']:

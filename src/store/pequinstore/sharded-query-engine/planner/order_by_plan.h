@@ -29,8 +29,22 @@ class OrderByPlan : public AbstractPlan {
 
   const std::vector<OrderByColumn>& GetOrderByColumns() const { return order_columns_; }
 
+  // Optional Top-N fusion (ORDER BY + LIMIT/OFFSET).
+  // When enabled, executor can do partial sort on (offset + limit) rows.
+  void SetTopN(uint64_t limit, uint64_t offset) {
+    has_top_n_ = true;
+    top_n_limit_ = limit;
+    top_n_offset_ = offset;
+  }
+  bool HasTopN() const { return has_top_n_; }
+  uint64_t GetTopNLimit() const { return top_n_limit_; }
+  uint64_t GetTopNOffset() const { return top_n_offset_; }
+
  private:
   std::vector<OrderByColumn> order_columns_;
+  bool has_top_n_ = false;
+  uint64_t top_n_limit_ = 0;
+  uint64_t top_n_offset_ = 0;
 };
 
 }  // namespace planner

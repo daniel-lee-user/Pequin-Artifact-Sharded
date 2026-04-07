@@ -4,6 +4,7 @@
 #include "../planner/abstract_plan.h"
 #include "../planner/seq_scan_plan.h"
 #include "../planner/predicate_expression.h"
+#include "../planner/join_plan.h"
 #include "SQLParser.h"
 #include "../planner/type_translator.h"
 #include "../common/internal_types.h"
@@ -12,14 +13,17 @@
 namespace sharddb {
 
 namespace catalog {
-  class Catalog;  // Forward declaration
+  class Catalog;      // Forward declaration
+  class TableSchema;  // Forward declaration
 }
 
 namespace parser {
 
 class StatementTranslator {
  public:
-  StatementTranslator(catalog::Catalog* catalog = nullptr) : catalog_(catalog) {}
+    StatementTranslator(catalog::Catalog* catalog = nullptr,
+                                            uint64_t left_probe_nlj_threshold = 512)
+            : catalog_(catalog), left_probe_nlj_threshold_(left_probe_nlj_threshold) {}
 
   // Main entry point — converts parsed SQLStatement into an AbstractPlan
   // version_id: The version identifier for INSERT operations (default: {1, 0})
@@ -30,6 +34,7 @@ class StatementTranslator {
  private:
   VersionId current_version_id_{1, 0};  // Store the version ID for use in translation
   catalog::Catalog* catalog_;  // Catalog for index lookup
+    uint64_t left_probe_nlj_threshold_ = 512;
 
   // SELECT statement translation
   std::unique_ptr<planner::AbstractPlan> TranslateSelect(const hsql::SelectStatement* stmt);
@@ -78,14 +83,31 @@ class StatementTranslator {
       std::unique_ptr<planner::AbstractPlan> plan, 
       const hsql::SelectStatement* stmt,
       std::unique_ptr<planner::PredicateExpression> where_predicate = nullptr);
-  
-  // Legacy helper functions (for backward compatibility)
-  bool ExtractPredicates(const hsql::Expr* expr, std::vector<planner::Predicate>& predicates);
-  bool ExtractKeyValues(const hsql::Expr* expr, std::vector<type::Value>& key_values);
-  
-  // New helper for composite primary keys - extracts column name-value pairs
-  bool ExtractKeyColumnValues(const hsql::Expr* expr, 
-                              std::map<std::string, type::Value>& key_map);
+
+  // Decompose a WHERE predicate for a two-table join into:
+  //  - left_filter:  single-table predicates for left table only
+  //  - right_filter: single-table predicates for right table only
+  //  - join_keys:    equality col-to-col comparisons (for hash join)
+  //  - residual:     everything else (non-equality cross-table, OR trees, etc.)
+  // Only works on top-level AND conjuncts — does not split inside OR branches.
+  void DecomposeJoinPredicate(
+      const planner::PredicateExpression* predicate,
+      const catalog::TableSchema* left_schema,
+      const catalog::TableSchema* right_schema,
+      const std::string& left_table,
+      const std::string& right_table,
+      std::vector<std::unique_ptr<planner::PredicateExpression>>& left_parts,
+      std::vector<std::unique_ptr<planner::PredicateExpression>>& right_parts,
+      std::vector<planner::JoinKeyPair>& join_keys,
+      std::vector<std::unique_ptr<planner::PredicateExpression>>& residual_parts);
+
+  // Helper: combine a vector of predicates into a single AND-tree (or nullptr if empty)
+  static std::unique_ptr<planner::PredicateExpression> CombineWithAnd(
+      std::vector<std::unique_ptr<planner::PredicateExpression>>& parts);
+
+  // Convert an hsql::Expr literal (int, float, string, null, unary-minus)
+  // into a type::Value.  Shared by DML translator and predicate builder.
+  static type::Value ExprToValue(const hsql::Expr* expr);
 };
 
 }  // namespace parser

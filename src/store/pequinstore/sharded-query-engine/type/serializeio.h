@@ -8,8 +8,8 @@
 * of the MIT license.  See the LICENSE file for details.                  *
 *                                                                         *
 ***************************************************************************/
-#ifndef HSTORESERIALIZEIO_H
-#define HSTORESERIALIZEIO_H
+#ifndef SHARDDB_HSTORESERIALIZEIO_H
+#define SHARDDB_HSTORESERIALIZEIO_H
 
 #include <limits>
 #include <string>

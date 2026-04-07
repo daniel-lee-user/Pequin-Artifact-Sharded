@@ -223,13 +223,13 @@ void RWSQLTransaction::ExecuteScanStatement(SyncClient &client, const std::strin
 
 
   if(POINT_READS_ENABLED && left_bound == right_bound){
-    statement = fmt::format("SELECT * FROM {0} WHERE key = {1}", table_name, left_bound);
+    statement = fmt::format("SELECT * FROM {0} WHERE rwkey = {1}", table_name, left_bound);
   }
   else if(left_bound <= right_bound){
-    statement = fmt::format("SELECT * FROM {0} WHERE key >= {1} AND key <= {2}", table_name, left_bound, right_bound);
+    statement = fmt::format("SELECT * FROM {0} WHERE rwkey >= {1} AND rwkey <= {2}", table_name, left_bound, right_bound);
   } 
   else{
-    statement = fmt::format("SELECT * FROM {0} WHERE key >= {1} OR key <= {2}", table_name, left_bound, right_bound);
+    statement = fmt::format("SELECT * FROM {0} WHERE rwkey >= {1} OR rwkey <= {2}", table_name, left_bound, right_bound);
   }
 
   if(readSecondaryCondition){
@@ -276,7 +276,7 @@ void RWSQLTransaction::ExecutePointStatements(SyncClient &client, const std::str
   while(idx != (right_bound + 1) % numKeys){
     idxs.push_back(idx);
 
-    statement = fmt::format("SELECT * FROM {0} WHERE key = {1}", table_name, idx);
+    statement = fmt::format("SELECT * FROM {0} WHERE rwkey = {1}", table_name, idx);
 
     Debug("Execute Query: %s", statement.c_str());
 
@@ -399,15 +399,15 @@ std::string RWSQLTransaction::GenerateStatement(const std::string &table_name, i
   std::string statement;
 
   if(readOnly){
-    if(POINT_READS_ENABLED && left_bound == right_bound) statement = fmt::format("SELECT * FROM {0} WHERE key = {1}", table_name, left_bound);
-    if(left_bound <= right_bound) statement = fmt::format("SELECT * FROM {0} WHERE key >= {1} AND key <= {2}", table_name, left_bound, right_bound);
-    else statement = fmt::format("SELECT * FROM {0} WHERE key >= {1} OR key <= {2}", table_name, left_bound, right_bound);
+    if(POINT_READS_ENABLED && left_bound == right_bound) statement = fmt::format("SELECT * FROM {0} WHERE rwkey = {1}", table_name, left_bound);
+    if(left_bound <= right_bound) statement = fmt::format("SELECT * FROM {0} WHERE rwkey >= {1} AND rwkey <= {2}", table_name, left_bound, right_bound);
+    else statement = fmt::format("SELECT * FROM {0} WHERE rwkey >= {1} OR rwkey <= {2}", table_name, left_bound, right_bound);
   }
   else{
-    if(POINT_READS_ENABLED && left_bound == right_bound) statement = fmt::format("UPDATE {0} SET value = value + 1 WHERE key = {1};", table_name, left_bound);
+    if(POINT_READS_ENABLED && left_bound == right_bound) statement = fmt::format("UPDATE {0} SET value = value + 1 WHERE rwkey = {1};", table_name, left_bound);
     // if(left_bound == right_bound) query = fmt::format("UPDATE {0} SET value = value + 1 WHERE key = {1};", table, left_bound); // POINT QUERY -- TODO: FOR NOW DISABLE
-    if(left_bound <= right_bound) statement = fmt::format("UPDATE {0} SET value = value + 1 WHERE key >= {1} AND key <= {2};", table_name, left_bound, right_bound);
-    else statement = fmt::format("UPDATE {0} SET value = value + 1 WHERE key >= {1} OR key <= {2};", table_name, left_bound, right_bound); 
+    if(left_bound <= right_bound) statement = fmt::format("UPDATE {0} SET value = value + 1 WHERE rwkey >= {1} AND rwkey <= {2};", table_name, left_bound, right_bound);
+    else statement = fmt::format("UPDATE {0} SET value = value + 1 WHERE rwkey >= {1} OR rwkey <= {2};", table_name, left_bound, right_bound); 
   }
   
   return statement;

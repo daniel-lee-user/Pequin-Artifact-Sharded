@@ -5,27 +5,78 @@
 #include "../storage/table/table.h"
 #include "../storage/table/row_key_utils.h"
 #include "../type/value_factory.h"
+#include "../../../common/table_kv_encoder.h"
 #include <iostream>
 
 namespace sharddb {
 namespace executor {
 
+// ---------------------------------------------------------------------------
+// Helper: EvaluatePredicate
+// ---------------------------------------------------------------------------
+bool SeqScanExecutor::EvaluatePredicate(
+    const storage::Row* row,
+    const catalog::TableSchema* schema) const {
+  if (!plan_->HasPredicateExpression()) return true;
+  return PredicateEvaluator::Evaluate(row, schema, plan_->GetPredicateExpression());
+}
+
+// ---------------------------------------------------------------------------
+// Helper: EncodeRowPK — encode a row's PK columns for the read set
+// ---------------------------------------------------------------------------
+std::string SeqScanExecutor::EncodeRowPK(
+    const storage::Row* row,
+    const std::string& table_name,
+    const std::vector<uint32_t>& pk_columns) {
+  std::vector<std::string> pk_strs;
+  pk_strs.reserve(pk_columns.size());
+  for (uint32_t col : pk_columns) {
+    pk_strs.push_back(row->GetValue(col).ToString());
+  }
+  return EncodeTableRow(table_name, pk_strs);
+}
+
+// ---------------------------------------------------------------------------
+// Helper: AddMatchingRow — predicate check + read-set + dep-set management
+// ---------------------------------------------------------------------------
+bool SeqScanExecutor::AddMatchingRow(
+    const std::shared_ptr<const storage::Row>& row,
+    const catalog::TableSchema* schema,
+    const std::string& table_name,
+    const std::vector<uint32_t>& pk_columns,
+    pequinstore::QueryReadSetMgr* read_set_mgr,
+    std::vector<std::shared_ptr<const storage::Row>>& out_rows) const {
+
+  if (!EvaluatePredicate(row.get(), schema)) return false;
+
+  out_rows.push_back(row);
+
+  if (read_set_mgr) {
+    const Timestamp& row_time = row->GetVersionTimestamp();
+    std::string encoded = EncodeRowPK(row.get(), table_name, pk_columns);
+    read_set_mgr->AddToReadSet(std::move(encoded), row_time);
+    if (!row->IsCommitted() && !row->GetTxnDigest().empty()) {
+      read_set_mgr->AddToDepSet(row->GetTxnDigest(), row_time);
+    }
+  }
+  return true;
+}
+
 ExecutionResult SeqScanExecutor::Execute(const QueryContext& context) {
   if (!plan_ || !catalog_) {
     return ExecutionResult::Error(Status::ExecutionError("Invalid plan or catalog"));
   }
+  Debug("Executing seq scan plan");
 
   // Check if we have child plans (e.g., from a JOIN)
   const auto& children = plan_->GetChildren();
   if (!children.empty()) {
-    // Execute child plan and filter its results
     return ExecuteWithChild(context, children[0].get());
   }
 
   // Normal table scan path
   const std::string& table_name = plan_->GetTableName();
   
-  // Get the table from catalog
   auto* table_entry = catalog_->GetTable(table_name);
   if (!table_entry) {
     return ExecutionResult::Error(Status::TableNotFound(table_name));
@@ -34,31 +85,23 @@ ExecutionResult SeqScanExecutor::Execute(const QueryContext& context) {
   const auto* schema = table_entry->GetSchema();
   auto* table = table_entry->GetTable();
   const auto& pk_columns = table_entry->GetPrimaryKeyColumns();
-  
-  // Get the version from context
   const VersionId& version_id = context.GetVersionId();
 
-  // Prepare result
-  std::vector<std::vector<type::Value>> result_rows;
+  // Prepare column projection.
+  // We only build the column_names list here; the actual physical-to-projected
+  // mapping is handled lazily via BuildProjectionMap()/GetProjectedValue() at
+  // serialization time, since we return zero-copy row_ptr results.
   std::vector<std::string> column_names;
-  
-  // Determine which columns to project
   const auto& projection_cols = plan_->GetProjectionColumns();
-  std::vector<uint32_t> projected_col_indices;
   
   if (plan_->IsSelectAll()) {
-    // SELECT * - all columns
     const auto& columns = schema->GetColumns();
-    column_names.reserve(columns.size());  // OPTIMIZATION: Reserve capacity
-    projected_col_indices.reserve(columns.size());  // OPTIMIZATION: Reserve capacity
+    column_names.reserve(columns.size());
     for (size_t i = 0; i < columns.size(); ++i) {
       column_names.push_back(columns[i].name);
-      projected_col_indices.push_back(i);
     }
   } else {
-    // SELECT specific columns
-    column_names.reserve(projection_cols.size());  // OPTIMIZATION: Reserve capacity
-    projected_col_indices.reserve(projection_cols.size());  // OPTIMIZATION: Reserve capacity
+    column_names.reserve(projection_cols.size());
     for (const auto& col_name : projection_cols) {
       int col_idx = schema->GetColumnIndex(col_name);
       if (col_idx < 0) {
@@ -66,35 +109,148 @@ ExecutionResult SeqScanExecutor::Execute(const QueryContext& context) {
             Status::SchemaMismatch("Column '" + col_name + "' does not exist in table"));
       }
       column_names.push_back(col_name);
-      projected_col_indices.push_back(static_cast<uint32_t>(col_idx));
     }
   }
 
-  // Full table scan - iterate over all keys
-  std::vector<const storage::Row*> matching_rows;
-  
-  // Include purged versions if this query is running in undo_delete (purge) mode
+  std::vector<std::shared_ptr<const storage::Row>> matching_rows;
+  auto* read_set_mgr = context.GetMutableQueryReadSetMgr();
+
+  // =======================================================================
+  // Mode 1: FindSnapshot — walk version chains, record txn digests
+  // =======================================================================
+  if (context.HasSnapshotMgr()) {
+    const auto* read_prepared_pred = context.GetReadPreparedPred();
+    size_t snapshot_prepared_k = context.GetSnapshotPreparedK();
+
+    table->ForEachKeyVersions(version_id, [&](const std::string& key, std::shared_ptr<const storage::Row> row, bool is_first) -> bool {
+      if (row->IsForceMaterialized()) return false;
+      const Timestamp& row_time = row->GetVersionTimestamp();
+
+      // Per-key state (reset on first version of each key)
+      thread_local bool found_committed;
+      thread_local size_t num_prepared_iters;
+      if (is_first) {
+        found_committed = false;
+        num_prepared_iters = 0;
+      }
+
+      if (row->IsCommitted()) {
+        found_committed = true;
+        if (context.CollectSnapshotSources() && context.HasSnapshotMgr()) {
+          context.AddSnapshotEvidence(table, key, row->GetTxnDigest(), row_time, true);
+        }
+        // Row visibility: first committed version is visible
+        AddMatchingRow(row, schema, table_name, pk_columns, read_set_mgr, matching_rows);
+        return true;  // done with this key
+      }
+
+      // Prepared version
+      if (found_committed) return true;
+
+      const std::string& txn_digest = row->GetTxnDigest();
+      bool should_add = !txn_digest.empty() &&
+                        num_prepared_iters < snapshot_prepared_k &&
+                        read_prepared_pred && (*read_prepared_pred)(txn_digest);
+      if (should_add) {
+        num_prepared_iters++;
+        if (context.CollectSnapshotSources() && context.HasSnapshotMgr()) {
+          context.AddSnapshotEvidence(table, key, txn_digest, row_time, false);
+        }
+
+        if (num_prepared_iters == 1) {
+          AddMatchingRow(row, schema, table_name, pk_columns, read_set_mgr, matching_rows);
+        }
+      }
+      return num_prepared_iters >= snapshot_prepared_k;
+    });
+
+    auto result = ExecutionResult::SelectSuccessFromRows(
+        std::move(matching_rows), std::move(column_names), schema);
+    if (context.CollectSnapshotSources()) {
+      result.snapshot_source_rows.reserve(result.result_rows.size());
+      for (const auto& rr : result.result_rows) {
+        if (rr.row_ptr) {
+          std::string pk = storage::SerializeKey(*rr.row_ptr, schema, pk_columns);
+          result.snapshot_source_rows.push_back({table, std::move(pk)});
+        }
+      }
+    }
+    if(result.result_rows.size() == 0) {
+      Warning("Seq Scan Find Snapshot: Result row size is empty");
+    }
+    return result;
+  }
+
+  // =======================================================================
+  // Mode 2: MaterializedSnapshot — committed always visible, prepared only
+  //         if txn_digest is in snapshot set
+  // =======================================================================
+  if (context.IsSnapshotRead()) {
+    const auto* snapshot_set = context.GetSnapshotSet();
+
+    table->ForEachKeyVersions(version_id, [&](const std::string& /*key*/, std::shared_ptr<const storage::Row> row, bool /*is_first*/) -> bool {
+      if (!row->IsCommitted()) {
+        const std::string& txn_digest = row->GetTxnDigest();
+        if (txn_digest.empty() || !snapshot_set ||
+            snapshot_set->find(txn_digest) == snapshot_set->end()) {
+          return false;  // not visible, continue to next version
+        }
+      }
+      AddMatchingRow(row, schema, table_name, pk_columns, read_set_mgr, matching_rows);
+      return true;  // done — first visible version
+    });
+
+    auto result = ExecutionResult::SelectSuccessFromRows(
+        std::move(matching_rows), std::move(column_names), schema);
+    if (context.CollectSnapshotSources()) {
+      result.snapshot_source_rows.reserve(result.result_rows.size());
+      for (const auto& rr : result.result_rows) {
+        if (rr.row_ptr) {
+          std::string pk = storage::SerializeKey(*rr.row_ptr, schema, pk_columns);
+          result.snapshot_source_rows.push_back({table, std::move(pk)});
+        }
+      }
+    }
+    if(result.result_rows.size() == 0) {
+      Warning("Seq Scan Mat Snapshot: Result row size is empty");
+    }
+    return result;
+  }
+
+  // =======================================================================
+  // Mode 3: Normal scan (no snapshot)
+  // =======================================================================
   bool include_purged = context.IsUndoDelete();
-  
-  table->ForEachRow(version_id, [&](const std::string& key, const storage::Row* row) {
-    // Apply predicates
-    bool matches = true;
-    
-    if (plan_->HasPredicateExpression()) {
-      // Use predicate expression tree with shared evaluator
-      const auto* pred_expr = plan_->GetPredicateExpression();
-      matches = PredicateEvaluator::Evaluate(row, schema, pred_expr);
+
+  table->ForEachRow(version_id, [&](const std::string& /*key*/, std::shared_ptr<const storage::Row> row) {
+    if (!EvaluatePredicate(row.get(), schema)) return;
+
+    if (read_set_mgr) {
+      const Timestamp& row_time = row->GetVersionTimestamp();
+      std::string encoded = EncodeRowPK(row.get(), table_name, pk_columns);
+      Debug("SeqScan ReadSet: encoded key: %s. Version: [%lu:%lu]",
+            encoded.c_str(), row_time.getTimestamp(), row_time.getID());
+      read_set_mgr->AddToReadSet(std::move(encoded), row_time);
+      if (!row->IsCommitted() && !row->GetTxnDigest().empty()) {
+        read_set_mgr->AddToDepSet(row->GetTxnDigest(), row_time);
+      }
     }
-    
-    if (matches) {
-      // Zero-copy: just store the pointer
-      matching_rows.push_back(row);
-    }
+
+    matching_rows.push_back(std::move(row));
   }, include_purged);
   
-  return ExecutionResult::SelectSuccessFromRows(std::move(matching_rows), std::move(column_names), schema);
-
-  return ExecutionResult::SelectSuccess({}, std::move(column_names));
+  auto result = ExecutionResult::SelectSuccessFromRows(
+      std::move(matching_rows), std::move(column_names), schema);
+  if (context.CollectSnapshotSources()) {
+    result.snapshot_source_rows.reserve(result.result_rows.size());
+    for (const auto& rr : result.result_rows) {
+      if (rr.row_ptr) {
+        std::string pk = storage::SerializeKey(*rr.row_ptr, schema, pk_columns);
+        result.snapshot_source_rows.push_back({table, std::move(pk)});
+      }
+    }
+  }
+  return result;
 }
 
 ExecutionResult SeqScanExecutor::ExecuteWithChild(const QueryContext& context, const planner::AbstractPlan* child_plan) {

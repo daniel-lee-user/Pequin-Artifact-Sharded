@@ -165,15 +165,14 @@ void VersionedKVStore<T, V>::getValue(const std::string &key, const T &t,
 template<class T, class V>
 bool VersionedKVStore<T, V>::get(const std::string &key,
     std::pair<T, V> &value) {
-  // check for existence of key in store
-  if (inStore(key)) {
-    typename storeMap::const_accessor a;
-    bool inStore = store.find(a, key);
-    VersionedKVStore<T, V>::VersionedValue v = *(a->second.rbegin());
-    value = std::make_pair(v.write, v.value);
-    return true;
+  // Hold a single accessor for the entire check+read.
+  typename storeMap::const_accessor a;
+  if (!store.find(a, key) || a->second.empty()) {
+    return false;
   }
-  return false;
+  VersionedKVStore<T, V>::VersionedValue v = *(a->second.rbegin());
+  value = std::make_pair(v.write, v.value);
+  return true;
 }
 
 /* Returns the value valid at given timestamp.
@@ -182,40 +181,42 @@ template<class T, class V>
 bool VersionedKVStore<T, V>::get(const std::string &key, const T &t,
     std::pair<T, V> &value) {
 
-  if (inStore(key)) {
-    typename std::set<VersionedKVStore<T, V>::VersionedValue>::iterator it;
-    getValue(key, t, it);
-
-    typename storeMap::const_accessor a;
-    bool inStore = store.find(a, key);
-    if (it != a->second.end()) {
-      value = std::make_pair((*it).write, (*it).value);
-      return true;
-    }
+  // Hold a single accessor for the entire lookup+copy so that a concurrent
+  // put() cannot erase the node between the iterator lookup and the read.
+  VersionedKVStore<T, V>::VersionedValue v(t);
+  typename storeMap::const_accessor a;
+  if (!store.find(a, key) || a->second.empty()) {
+    return false;
   }
-  return false;
+  auto it = a->second.upper_bound(v);
+  if (it == a->second.begin()) {
+    return false;  // no version <= t
+  }
+  --it;
+  value = std::make_pair(it->write, it->value);
+  return true;
 }
 
 template<class T, class V>
 bool VersionedKVStore<T, V>::getRange(const std::string &key, const T &t,
     std::pair<T, T> &range) {
 
-  if (inStore(key)) {
-    typename std::set<VersionedKVStore<T, V>::VersionedValue>::iterator it;
-    getValue(key, t, it);
-
-    typename storeMap::const_accessor a;
-    bool inStore = store.find(a, key);
-    if (it != a->second.end()) {
-      range.first = (*it).write;
-      it++;
-      if (it != a->second.end()) {
-        range.second = (*it).write;
-      }
-      return true;
-    }
+  VersionedKVStore<T, V>::VersionedValue v(t);
+  typename storeMap::const_accessor a;
+  if (!store.find(a, key) || a->second.empty()) {
+    return false;
   }
-  return false;
+  auto it = a->second.upper_bound(v);
+  if (it == a->second.begin()) {
+    return false;
+  }
+  --it;
+  range.first = it->write;
+  ++it;
+  if (it != a->second.end()) {
+    range.second = it->write;
+  }
+  return true;
 }
 
 template<class T, class V>
@@ -265,39 +266,42 @@ template<class T, class V>
 void VersionedKVStore<T, V>::commitGet(const std::string &key,
     const T &readTime, const T &commit) {
   // Hmm ... could read a key we don't have if we are behind ... do we commit this or wait for the log update?
-  if (inStore(key)) {
-    typename std::set<VersionedKVStore<T, V>::VersionedValue>::iterator it;
-    getValue(key, readTime, it);
-
-    typename storeMap::const_accessor a;
-    bool inStore = store.find(a, key);
-    if (it != a->second.end()) {
-      // figure out if anyone has read this version before
-      typename lastReadsMap::accessor b;
-      bool inLastReads = lastReads.find(b, key);
-      if (inLastReads &&
-        b->second.find((*it).write) != b->second.end() &&
-        b->second[(*it).write] < commit) {
-        b->second[(*it).write] = commit;
-      }
+  VersionedKVStore<T, V>::VersionedValue v(readTime);
+  typename storeMap::const_accessor a;
+  if (!store.find(a, key) || a->second.empty()) {
+    return;  // key not in store, ignore the read
+  }
+  auto it = a->second.upper_bound(v);
+  if (it == a->second.begin()) {
+    return;
+  }
+  --it;
+  {
+    // figure out if anyone has read this version before
+    typename lastReadsMap::accessor b;
+    bool inLastReads = lastReads.find(b, key);
+    if (inLastReads &&
+      b->second.find(it->write) != b->second.end() &&
+      b->second[it->write] < commit) {
+      b->second[it->write] = commit;
     }
-  } // otherwise, ignore the read
+  }
 }
 
 template<class T, class V>
 bool VersionedKVStore<T, V>::getLastRead(const std::string &key, T &lastRead) {
 
-  if (inStore(key)) {
-    typename storeMap::const_accessor a;
-    store.find(a, key);
-    VersionedValue v = *(a->second.rbegin());
+  typename storeMap::const_accessor a;
+  if (!store.find(a, key) || a->second.empty()) {
+    return false;
+  }
+  VersionedValue v = *(a->second.rbegin());
 
-    typename lastReadsMap::accessor b;
-    bool inLastReads = lastReads.find(b, key);
-    if (inLastReads &&  b->second.find(v.write) != b->second.end()) {
-      lastRead = b->second[v.write];
-      return true;
-    }
+  typename lastReadsMap::accessor b;
+  bool inLastReads = lastReads.find(b, key);
+  if (inLastReads &&  b->second.find(v.write) != b->second.end()) {
+    lastRead = b->second[v.write];
+    return true;
   }
   return false;
 }
@@ -309,22 +313,23 @@ template<class T, class V>
 bool VersionedKVStore<T, V>::getLastRead(const std::string &key, const T &t,
     T &lastRead) {
 
-  if (inStore(key)) {
-    typename std::set<VersionedKVStore<T, V>::VersionedValue>::iterator it;
-    getValue(key, t, it);
+  VersionedKVStore<T, V>::VersionedValue v(t);
+  typename storeMap::const_accessor a;
+  if (!store.find(a, key) || a->second.empty()) {
+    return false;
+  }
+  auto it = a->second.upper_bound(v);
+  if (it == a->second.begin()) {
+    return false;
+  }
+  --it;
 
-    // TODO: this ASSERT seems incorrect. Why should we expect to find a value
-    //    at given time t? There is no constraint on t, so we have no guarantee
-    //    that a valid version exists.
-    // UW_ASSERT(it != store[key].end());
-
-    // figure out if anyone has read this version before
-    typename lastReadsMap::accessor b;
-    bool inLastReads = lastReads.find(b, key);
-    if (inLastReads && b->second.find((*it).write) != b->second.end()) {
-      lastRead = b->second[(*it).write];
-      return true;
-    }
+  // figure out if anyone has read this version before
+  typename lastReadsMap::accessor b;
+  bool inLastReads = lastReads.find(b, key);
+  if (inLastReads && b->second.find(it->write) != b->second.end()) {
+    lastRead = b->second[it->write];
+    return true;
   }
   return false;
 }

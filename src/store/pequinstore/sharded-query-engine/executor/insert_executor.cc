@@ -70,11 +70,14 @@ ExecutionResult InsertExecutor::Execute(const QueryContext& context) {
       }
     }
 
-    // Insert the row at the specified version
+    // Insert the row at the specified version with transaction metadata
     try {
       // Pass is_purge flag to InsertRow to handle purge operations
       // InsertRow will compute the key and call Insert()
-      auto* inserted_row = table_entry->InsertRow(std::move(full_row), version_id, is_committed, is_purge);
+      auto* inserted_row = table_entry->InsertRow(
+          std::move(full_row), version_id, is_committed, is_purge, false,
+          context.GetTxnDigest(), context.IsForceMaterialized(),
+          context.GetCommitProof());
       if (inserted_row) {
         insert_count++;
       } else {

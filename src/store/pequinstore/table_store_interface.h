@@ -27,6 +27,7 @@
 #include "store/pequinstore/common.h" //for ReadSetMgr
 
 #include "store/pequinstore/sql_interpreter.h"
+#include <cstdint>
 
 namespace pequinstore {
 
@@ -40,9 +41,13 @@ namespace pequinstore {
 
 class TableStore {
     public:
-        TableStore(): sql_interpreter(nullptr) {};
+        TableStore(): sql_interpreter(nullptr), profiling_enabled_(false), profiling_report_every_(1000), profiling_slow_query_threshold_us_(5000) {};
         TableStore(const QueryParameters *query_params, std::string &table_registry_path, find_table_version &&find_table_version, read_prepared_pred &&read_prepared_pred):
-            query_params(query_params), sql_interpreter(query_params) {
+            query_params(query_params),
+            sql_interpreter(query_params),
+            profiling_enabled_(query_params ? query_params->enableProfiling : false),
+            profiling_report_every_(query_params ? (query_params->profilingReportEvery == 0 ? 1000 : query_params->profilingReportEvery) : 1000),
+            profiling_slow_query_threshold_us_(query_params ? query_params->profilingSlowQueryThresholdUs : 5000) {
             sql_interpreter.RegisterTables(table_registry_path);
             record_table_version = std::move(find_table_version);
             can_read_prepared = std::move(read_prepared_pred);
@@ -108,12 +113,23 @@ class TableStore {
         // virtual std::string ExecReadOnSnapshot(const std::string &query_id, std::string &query_statement, const Timestamp &ts, QueryReadSetMgr &readSetMgr, bool abort_early = false) = 0; 
 
 
+        // Profiling controls shared by Peloton and sharded DBMS backends.
+        // - enabled: gate all profiling logic
+        // - report_every: print avg/max latency every N queries
+        // - slow_query_threshold_us: print query text when a query exceeds this latency
+        bool IsProfilingEnabled() const { return profiling_enabled_; }
+        uint64_t GetProfilingReportEvery() const { return profiling_report_every_; }
+
+        uint64_t GetProfilingSlowQueryThresholdUs() const { return profiling_slow_query_threshold_us_; }
+
         const QueryParameters *query_params;
         find_table_version record_table_version;  //void function that finds current table version  ==> set bool accordingly whether using for read set or snapshot. Set un-used manager to nullptr
         read_prepared_pred can_read_prepared; //bool function to determine whether or not to read prepared row
         SQLTransformer sql_interpreter;
-    private:
-        
+    protected:
+        const bool profiling_enabled_;
+        const uint64_t profiling_report_every_;
+        const uint64_t profiling_slow_query_threshold_us_;
 };
 
 } // namespace pequinstore

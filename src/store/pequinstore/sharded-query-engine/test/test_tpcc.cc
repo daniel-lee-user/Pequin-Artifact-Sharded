@@ -260,7 +260,7 @@ int main() {
     pipeline.ExecuteQuery("INSERT INTO new_order VALUES (1, 1, 2994);", 19, 0);
     
     // Insert Order Lines
-    pipeline.ExecuteQuery("INSERT INTO order_line VALUES (1, 1, 2991, 1, 1, 1, 0, 5, 5000, 'dist info 1');", 20, 0);
+    pipeline.ExecuteQuery("INSERT INTO order_line VALUES (1, 1, 2991, 1, 1, 1, 0, 5, -5000, 'dist info 1');", 20, 0);
     pipeline.ExecuteQuery("INSERT INTO order_line VALUES (1, 1, 2991, 2, 2, 1, 0, 3, 6000, 'dist info 2');", 21, 0);
     pipeline.ExecuteQuery("INSERT INTO order_line VALUES (1, 1, 2992, 1, 3, 1, 0, 2, 3000, 'dist info 3');", 22, 0);
     pipeline.ExecuteQuery("INSERT INTO order_line VALUES (1, 1, 2993, 1, 1, 1, 1640995401, 4, 4000, 'dist info 4');", 23, 0);

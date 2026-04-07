@@ -23,21 +23,27 @@ OrderedMapIndex::OrderedMapIndex(std::string index_name,
 // OPTIMIZATION: Rvalue reference overload - avoids copying the key vector
 void OrderedMapIndex::Insert(KeyType&& key, const std::string& primary_key, const VersionId& vid) {
   // Get or create the version set for this key (key is moved into the map)
-  auto& version_set = index_map_[std::move(key)];
-  version_set.insert(IndexVersionedValue(vid, primary_key, false));
+  auto& wrapper = index_map_[std::move(key)];
+
+  std::unique_lock lock(wrapper.mutex);
+  wrapper.set.insert(IndexVersionedValue(vid, primary_key, false));
 }
 
 // Const reference overload for cases where caller needs to keep the key
 void OrderedMapIndex::Insert(const KeyType& key, const std::string& primary_key, const VersionId& vid) {
   // Get or create the version set for this key
-  auto& version_set = index_map_[key];
-  version_set.insert(IndexVersionedValue(vid, primary_key, false));
+  auto& wrapper = index_map_[key];
+
+  std::unique_lock lock(wrapper.mutex);
+  wrapper.set.insert(IndexVersionedValue(vid, primary_key, false));
 }
 
 void OrderedMapIndex::Delete(const KeyType& key, const std::string& primary_key, const VersionId& vid) {
   // For MVCC, insert a tombstone entry
-  auto& version_set = index_map_[key];
-  version_set.insert(IndexVersionedValue(vid, primary_key, true));
+  auto& wrapper = index_map_[key];
+
+  std::unique_lock lock(wrapper.mutex);
+  wrapper.set.insert(IndexVersionedValue(vid, primary_key, true));
 }
 
 std::vector<IndexEntry> OrderedMapIndex::Lookup(const KeyType& key, const VersionId& query_vid) {
@@ -48,8 +54,9 @@ std::vector<IndexEntry> OrderedMapIndex::Lookup(const KeyType& key, const Versio
     return result;
   }
   
-  const auto& version_set = map_it->second;
-  
+  const auto& wrapper = map_it->second;
+  std::shared_lock lock(wrapper.mutex);
+  const auto& version_set = wrapper.set;
   // Track the latest version for each unique primary key
   // Since version_set is ordered by (timestamp, primary_key), we process in order
   // and keep the latest visible version for each primary key
@@ -86,7 +93,9 @@ std::vector<IndexEntry> OrderedMapIndex::RangeScan(const KeyType& lower,
   auto end = index_map_.upper_bound(upper);
   
   for (; it != end; ++it) {
-    const auto& version_set = it->second;
+    const auto& wrapper = it->second;
+    std::shared_lock lock(wrapper.mutex);
+    const auto& version_set = wrapper.set;
     
     // For each version in this index key's version set
     for (const auto& versioned_val : version_set) {
@@ -141,8 +150,10 @@ std::vector<IndexEntry> OrderedMapIndex::PrefixScan(const KeyType& prefix,
     }
     
     // Key matches prefix - process all versions for this index key
-    const auto& version_set = it->second;
-    
+    const auto& wrapper = it->second;
+    std::shared_lock lock(wrapper.mutex);
+    const auto& version_set = wrapper.set;
+      
     for (const auto& versioned_val : version_set) {
       // OPTIMIZATION: Since set is ordered by timestamp, break when we exceed query_vid
       if (versioned_val.write_version > query_vid) {

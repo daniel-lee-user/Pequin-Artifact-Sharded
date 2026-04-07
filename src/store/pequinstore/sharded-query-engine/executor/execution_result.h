@@ -26,8 +26,6 @@ struct JoinTuple {
     primary_keys.push_back(std::move(right_key));
   }
   
-  // Legacy row_indices accessor for backwards compatibility (deprecated)
-  std::vector<size_t> row_indices;  // Kept for compatibility with old code
 };
 
 // Metadata about which tables are involved in the join
@@ -76,7 +74,7 @@ struct JoinMetadata {
       return type::ValueFactory::GetNullValueByType(type::TypeId::INTEGER);
     }
     
-    const storage::Row* row = tables[table_idx]->LookupByKey(
+    auto row = tables[table_idx]->LookupByKey(
         tuple.primary_keys[table_idx], version_id, include_purged);
     
     if (!row || row->IsDeleted()) {
@@ -88,10 +86,13 @@ struct JoinMetadata {
 };
 
 // Result row can be either a pointer to an existing Row (zero-copy)
-// or a vector of Values (for JOIN results)
+// or a vector of Values (for JOIN results).
+// For row-pointer results the shared_ptr keeps the underlying Row alive
+// even if another thread concurrently erases the version-store entry.
 struct ResultRow {
-  const storage::Row* row_ptr = nullptr;  // For zero-copy scan results
-  std::vector<type::Value> values;         // For JOIN/aggregate results
+  std::shared_ptr<const storage::Row> row_holder;  // Ownership (keeps Row alive)
+  const storage::Row* row_ptr = nullptr;            // Fast raw access (always == row_holder.get() when set)
+  std::vector<type::Value> values;                   // For JOIN/aggregate results
   
   bool IsRowPointer() const { return row_ptr != nullptr; }
   
@@ -105,11 +106,31 @@ struct ResultRow {
   }
   
   size_t Size() const {
-    return row_ptr ? row_ptr->GetSchema()->GetColumnCount() : values.size();
+    return row_ptr ? row_ptr->GetColumnCount() : values.size();
   }
-  
+
+  // Get string representation of value by index
+  std::string GetStringValue(size_t idx) const {
+    if (row_ptr) {
+      return row_ptr->GetStringValue(idx);
+    } else {
+      if (idx >= values.size()) return "out of bounds";
+      return values[idx].ToString();
+    }
+  }
+
   // Factory methods
-  static ResultRow FromRowPointer(const storage::Row* row) {
+  static ResultRow FromRowPointer(std::shared_ptr<const storage::Row> row) {
+    ResultRow result;
+    result.row_ptr = row.get();
+    result.row_holder = std::move(row);
+    return result;
+  }
+
+  // Legacy factory from raw pointer — should only be used when lifetime is
+  // otherwise guaranteed (e.g., within a version-chain walk callback where
+  // the RowValue's shared_ptr is still alive on the stack).
+  static ResultRow FromRawPointer(const storage::Row* row) {
     ResultRow result;
     result.row_ptr = row;
     return result;
@@ -120,6 +141,47 @@ struct ResultRow {
     result.values = std::move(vals);
     return result;
   }
+
+  // Materialize this ResultRow into a vector<Value> (deep copy).
+  // For write executors (UPDATE/DELETE) that need owned values.
+  std::vector<type::Value> MaterializeValues() const {
+    std::vector<type::Value> row;
+    size_t n = Size();
+    row.reserve(n);
+    for (size_t i = 0; i < n; ++i) {
+      row.push_back(GetValue(i).Copy());
+    }
+    return row;
+  }
+
+  // Materialize with column projection (only columns in column_names, using schema).
+  std::vector<type::Value> MaterializeValues(
+      const std::vector<std::string>& column_names,
+      const catalog::TableSchema* schema) const {
+    std::vector<type::Value> row;
+    row.reserve(column_names.size());
+    if (row_ptr && schema) {
+      for (const auto& col_name : column_names) {
+        int col_idx = schema->GetColumnIndex(col_name);
+        if (col_idx >= 0) {
+          row.push_back(row_ptr->GetValue(col_idx).Copy());
+        }
+      }
+    } else {
+      for (size_t i = 0; i < Size(); ++i) {
+        row.push_back(GetValue(i).Copy());
+      }
+    }
+    return row;
+  }
+};
+
+// Tracks (table, primary_key) pairs for rows that contributed to the final
+// result.  Used by the snapshot post-pass so that only transactions that
+// produced rows actually in the query result are added to the snapshot.
+struct SnapshotSourceRow {
+  storage::Table* table;
+  std::string primary_key;  // serialised PK as used by Table::WalkKeyVersions
 };
 
 struct ExecutionResult {
@@ -129,6 +191,11 @@ struct ExecutionResult {
   // For SELECT queries - can be either row pointers or value vectors
   std::vector<ResultRow> result_rows;
   std::vector<std::string> column_names;
+  std::vector<std::string> unqual_column_names; // Without table. prefix
+
+  // Source rows that contributed to this result (for deferred snapshot).
+  // Populated by scan/join executors; propagated through aggregate/orderby/limit.
+  std::vector<SnapshotSourceRow> snapshot_source_rows;
   
   // Schema information (optional, for row pointer results)
   const catalog::TableSchema* schema = nullptr;
@@ -144,35 +211,57 @@ struct ExecutionResult {
   std::vector<JoinTuple> join_tuples;
   std::shared_ptr<JoinMetadata> join_metadata;
   
-  // For backward compatibility - materialize all rows to value vectors
+  // Build mapping from projected column index → physical column index.
+  // For value-based ResultRows, projected == physical.
+  // For row_ptr ResultRows with a schema, we need to resolve via column_names.
+  std::vector<int> BuildProjectionMap() const {
+    std::vector<int> map;
+    map.reserve(column_names.size());
+    if (schema) {
+      for (const auto& col_name : column_names) {
+        map.push_back(schema->GetColumnIndex(col_name));
+      }
+    } else {
+      for (size_t i = 0; i < column_names.size(); ++i) {
+        map.push_back(static_cast<int>(i));
+      }
+    }
+    return map;
+  }
+
+  // Get projected value from a ResultRow.
+  // projected_idx is relative to column_names; for row_ptr results with a
+  // schema the physical column may differ.
+  const type::Value& GetProjectedValue(const ResultRow& row, size_t projected_idx) const {
+    if (row.row_ptr && schema) {
+      int phys = schema->GetColumnIndex(column_names[projected_idx]);
+      return row.row_ptr->GetValue(phys);
+    }
+    return row.GetValue(projected_idx);
+  }
+
+  // Same, but using a pre-built projection map (avoids repeated name lookups).
+  const type::Value& GetProjectedValue(const ResultRow& row, size_t projected_idx,
+                                       const std::vector<int>& proj_map) const {
+    if (row.row_ptr && schema) {
+      return row.row_ptr->GetValue(proj_map[projected_idx]);
+    }
+    return row.GetValue(projected_idx);
+  }
+  
+  // For backward compatibility - materialize all rows to value vectors.
+  // Prefer iterating result_rows directly with GetValue() for read-only access.
   std::vector<std::vector<type::Value>> GetRows() const {
     // If this is a join result, we need to materialize from row IDs
     if (is_join_result && join_metadata) {
       return MaterializeJoinResult();
     }
     
-    // Otherwise, materialize from ResultRow objects
-    // For row-pointer based results, we need to project only the requested columns
+    // Materialize from ResultRow objects using the per-row helper
     std::vector<std::vector<type::Value>> rows;
+    rows.reserve(result_rows.size());
     for (const auto& result_row : result_rows) {
-      std::vector<type::Value> row;
-      
-      // If this is a row pointer result with a schema, we need to project columns
-      if (result_row.row_ptr && schema) {
-        // Project only the columns in column_names
-        for (const auto& col_name : column_names) {
-          int col_idx = schema->GetColumnIndex(col_name);
-          if (col_idx >= 0) {
-            row.push_back(result_row.row_ptr->GetValue(col_idx).Copy());
-          }
-        }
-      } else {
-        // Value-based result - just copy all values
-        for (size_t i = 0; i < result_row.Size(); ++i) {
-          row.push_back(result_row.GetValue(i).Copy());
-        }
-      }
-      rows.push_back(std::move(row));
+      rows.push_back(result_row.MaterializeValues(column_names, schema));
     }
     return rows;
   }
@@ -206,8 +295,9 @@ struct ExecutionResult {
         
         // Get the row from this table using primary key
         storage::Table* table = join_metadata->tables[table_idx];
-        const storage::Row* row_ptr = table->LookupByKey(
+        auto row_sp = table->LookupByKey(
             tuple.primary_keys[table_idx], version_id, this->include_purged);
+        const storage::Row* row_ptr = row_sp.get();
         
         if (!row_ptr || row_ptr->IsDeleted()) {
           // Row not found or deleted - add NULLs
@@ -267,6 +357,7 @@ struct ExecutionResult {
     ExecutionResult result;
     result.status = Status::OK();
     result.column_names = std::move(columns);
+    result.unqual_column_names = result.column_names; // Copy for unqual names as default
     result.rows_affected = rows.size();
     
     // Convert to ResultRow format
@@ -276,20 +367,22 @@ struct ExecutionResult {
     return result;
   }
   
-  // For row-pointer based results (zero-copy scans)
+  // For row-pointer based results (zero-copy scans).
+  // Takes shared_ptr to keep rows alive across concurrent version-store mutations.
   static ExecutionResult SelectSuccessFromRows(
-      std::vector<const storage::Row*> rows,
+      std::vector<std::shared_ptr<const storage::Row>> rows,
       std::vector<std::string> columns,
       const catalog::TableSchema* schema) {
     ExecutionResult result;
     result.status = Status::OK();
     result.column_names = std::move(columns);
+    result.unqual_column_names = result.column_names; // Copy for unqual names as default
     result.schema = schema;
     result.rows_affected = rows.size();
     
     // Convert to ResultRow format
-    for (const auto* row : rows) {
-      result.result_rows.push_back(ResultRow::FromRowPointer(row));
+    for (auto& row : rows) {
+      result.result_rows.push_back(ResultRow::FromRowPointer(std::move(row)));
     }
     return result;
   }
@@ -299,6 +392,7 @@ struct ExecutionResult {
       std::vector<JoinTuple> join_tuples,
       std::shared_ptr<JoinMetadata> join_metadata,
       std::vector<std::string> column_names,
+      std::vector<std::string> unqual_column_names,
       const VersionId& version_id,
       bool include_purged = false) {
     
@@ -307,6 +401,7 @@ struct ExecutionResult {
     result.join_tuples = std::move(join_tuples);
     result.join_metadata = std::move(join_metadata);
     result.column_names = std::move(column_names);
+    result.unqual_column_names = std::move(unqual_column_names);
     result.version_id = version_id;
     result.include_purged = include_purged;
     result.is_join_result = true;
@@ -314,6 +409,17 @@ struct ExecutionResult {
     return result;
   }
   
+  // Backwards compatible definition for old caller
+  static ExecutionResult SelectSuccessFromJoin(
+      std::vector<JoinTuple> join_tuples,
+      std::shared_ptr<JoinMetadata> join_metadata,
+      std::vector<std::string> column_names,
+      const VersionId& version_id,
+      bool include_purged = false) {
+      std::vector<std::string> unqual(column_names);
+      return SelectSuccessFromJoin(std::move(join_tuples), std::move(join_metadata), std::move(column_names), std::move(unqual), version_id, include_purged);
+  }
+
   bool IsSuccess() const { return status.IsOK(); }
   bool IsError() const { return status.IsError(); }
 };

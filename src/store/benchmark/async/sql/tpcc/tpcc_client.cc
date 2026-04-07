@@ -44,7 +44,7 @@ TPCCSQLClient::TPCCSQLClient(bool run_sequential, SyncClient &client, Transport 
     uint32_t delivery_ratio, uint32_t payment_ratio, uint32_t order_status_ratio,
     uint32_t stock_level_ratio, bool static_w_id,
     uint32_t abortBackoff, bool retryAborted, uint32_t maxBackoff, uint32_t maxAttempts, uint32_t timeout,
-    const std::string &latencyFilename) :
+    bool useReflexiveQueries, const std::string &latencyFilename) :
       SyncTransactionBenchClient(client, transport, seed, numRequests,
         expDuration, delay, warmupSec, cooldownSec, tputInterval, abortBackoff,
         retryAborted, maxBackoff, maxAttempts, timeout, latencyFilename), 
@@ -53,7 +53,7 @@ TPCCSQLClient::TPCCSQLClient(bool run_sequential, SyncClient &client, Transport 
       C_c_last(C_c_last), new_order_ratio(new_order_ratio),
       delivery_ratio(delivery_ratio), payment_ratio(payment_ratio),
       order_status_ratio(order_status_ratio), stock_level_ratio(stock_level_ratio),
-      static_w_id(static_w_id), delivery(false) {
+      static_w_id(static_w_id), delivery(false), useReflexiveQueries(useReflexiveQueries) {
   stockLevelDId = std::uniform_int_distribution<uint32_t>(1, 10)(GetRand());
 }
 
@@ -109,7 +109,7 @@ SyncTransaction* TPCCSQLClient::GetNextTransaction() {
       did = std::uniform_int_distribution<uint32_t>(1, 10)(gen);
     }
     lastOp = "stock_level";
-    return new SQLStockLevel(GetTimeout(), wid, did, gen);
+    return new SQLStockLevel(GetTimeout(), wid, did, gen, useReflexiveQueries);
   } else {
     deliveryDId = 1;
     deliveryWId = wid;

@@ -43,13 +43,14 @@ class TPCCSQLClient : public SyncTransactionBenchClient {
       uint32_t delivery_ratio, uint32_t payment_ratio, uint32_t order_status_ratio,
       uint32_t stock_level_ratio, bool static_w_id,
       uint32_t abortBackoff, bool retryAborted, uint32_t maxBackoff, uint32_t maxAttempts,
-      uint32_t timeout,
+      uint32_t timeout, bool useReflexiveQueries,
       const std::string &latencyFilename = "");
 
   virtual ~TPCCSQLClient();
 
  protected:
   bool run_sequential;
+  bool useReflexiveQueries;
   
   virtual SyncTransaction *GetNextTransaction();
   virtual std::string GetLastOp() const;

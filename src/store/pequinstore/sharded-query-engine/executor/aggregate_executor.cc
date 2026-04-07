@@ -3,11 +3,14 @@
 #include "index_scan_executor.h"
 #include "order_by_executor.h"
 #include "limit_executor.h"
+#include "join_executor.h"
 #include "../planner/seq_scan_plan.h"
 #include "../planner/index_scan_plan.h"
 #include "../planner/order_by_plan.h"
 #include "../planner/limit_plan.h"
+#include "../planner/join_plan.h"
 #include <unordered_map>
+#include <unordered_set>
 #include <algorithm>
 #include <cmath>
 #include <iostream>
@@ -15,14 +18,16 @@
 namespace sharddb {
 namespace executor {
 
-// Helper to create a composite key from multiple group by values
-std::string MakeGroupKey(const std::vector<type::Value>& values) {
+// Helper to create a composite key from group-by column values in a ResultRow.
+// Uses a projection map for correct column access on row_ptr results.
+static std::string MakeGroupKeyFromRow(const ResultRow& row,
+                                       const std::vector<size_t>& group_by_indices,
+                                       const ExecutionResult& result,
+                                       const std::vector<int>& proj_map) {
   std::string key;
-  // OPTIMIZATION: Pre-reserve approximate capacity to avoid reallocations
-  // Assume average of 10 chars per value + 1 separator
-  key.reserve(values.size() * 11);
-  for (const auto& val : values) {
-    key += val.ToString() + "|";
+  key.reserve(group_by_indices.size() * 11);
+  for (size_t idx : group_by_indices) {
+    key += result.GetProjectedValue(row, idx, proj_map).ToString() + "|";
   }
   return key;
 }
@@ -34,31 +39,43 @@ struct AggregateState {
   type::Value min_val = type::Value(type::TypeId::INTEGER, 0);
   type::Value max_val = type::Value(type::TypeId::INTEGER, 0);
   bool initialized = false;
+  std::unordered_set<std::string> distinct_set;  // For DISTINCT aggregates
 
-  void Update(const type::Value& val) {
+  void Update(const type::Value& val, bool distinct, const std::string &func_name) {
+    if(val.IsNull()) {
+      // don't consider null values for updating
+      return;
+    }
+    if(distinct) {
+      std::string key = val.ToString();
+      if(distinct_set.find(key) != distinct_set.end()) {
+        return;
+      }
+      distinct_set.insert(std::move(key));
+    }
     count++;
     
     // Handle numeric aggregates
-    if (val.GetTypeId() == type::TypeId::INTEGER || 
-        val.GetTypeId() == type::TypeId::BIGINT ||
-        val.GetTypeId() == type::TypeId::SMALLINT ||
-        val.GetTypeId() == type::TypeId::TINYINT) {
-      sum += val.GetAs<int64_t>();
-    } else if (val.GetTypeId() == type::TypeId::DECIMAL) {
-      sum += val.GetAs<double>();
-    }
-    
-    // Handle MIN/MAX
-    if (!initialized) {
-      min_val = val;
-      max_val = val;
-      initialized = true;
-    } else {
-      if (val.CompareLessThan(min_val) == CmpBool::CmpTrue) {
-        min_val = val;
+    if(func_name[0] == 'S') { // SUM
+      if (val.GetTypeId() == type::TypeId::INTEGER || 
+          val.GetTypeId() == type::TypeId::BIGINT ||
+          val.GetTypeId() == type::TypeId::SMALLINT ||
+          val.GetTypeId() == type::TypeId::TINYINT) {
+        sum += val.GetAs<int64_t>();
+      } else if (val.GetTypeId() == type::TypeId::DECIMAL) {
+        sum += val.GetAs<double>();
       }
-      if (val.CompareGreaterThan(max_val) == CmpBool::CmpTrue) {
+    } else if(func_name[0] == 'M') { // MIN or MAX
+      if (!initialized) {
+        min_val = val;
         max_val = val;
+        initialized = true;
+      } else {
+        if (func_name == "MIN" && val.CompareLessThan(min_val) == CmpBool::CmpTrue) {
+          min_val = val;
+        } else if (func_name == "MAX" && val.CompareGreaterThan(max_val) == CmpBool::CmpTrue) {
+          max_val = val;
+        }
       }
     }
   }
@@ -75,6 +92,7 @@ ExecutionResult AggregateExecutor::Execute(const QueryContext& context) {
   if (children.empty()) {
     return ExecutionResult::Error(Status::ExecutionError("AGGREGATE plan has no child plan"));
   }
+  Debug("executing aggregate");
 
   // Create executor for child plan
   const auto* child_plan = children[0].get();
@@ -101,6 +119,11 @@ ExecutionResult AggregateExecutor::Execute(const QueryContext& context) {
       child_executor = std::make_unique<LimitExecutor>(limit_plan, catalog_);
       break;
     }
+    case planner::PlanType::Join: {
+      const auto* join_plan = static_cast<const planner::JoinPlan*>(child_plan);
+      child_executor = std::make_unique<JoinExecutor>(join_plan, catalog_);
+      break;
+    }
     default:
       return ExecutionResult::Error(Status::ExecutionError(
           "AGGREGATE does not support this child plan type yet"));
@@ -113,68 +136,118 @@ ExecutionResult AggregateExecutor::Execute(const QueryContext& context) {
     return child_result;
   }
 
+  // Preserve snapshot source rows from the child — aggregates don't filter
+  // rows, so all source rows contribute to the aggregate result.
+  std::vector<SnapshotSourceRow> saved_snapshot_sources =
+      std::move(child_result.snapshot_source_rows);
+
   const auto& group_by_columns = plan_->GetGroupByColumns();
   const auto& aggregates = plan_->GetAggregates();
   const auto& child_column_names = child_result.column_names;
-  const auto child_rows = child_result.GetRows();  // Materialize rows from ResultRow format
 
   // Find indices for group by columns
   std::vector<size_t> group_by_indices;
-  group_by_indices.reserve(group_by_columns.size());  // OPTIMIZATION: Reserve capacity
+  group_by_indices.reserve(group_by_columns.size());
   for (const auto& col_name : group_by_columns) {
-    auto it = std::find(child_column_names.begin(), child_column_names.end(), col_name);
-    if (it == child_column_names.end()) {
-      return ExecutionResult::Error(Status::ExecutionError(
-          "GROUP BY column '" + col_name + "' not found in result set"));
+    auto it = std::find(child_column_names.cbegin(), child_column_names.cend(), col_name);
+    if (it != child_column_names.cend()) {
+      group_by_indices.push_back(
+          static_cast<size_t>(std::distance(child_column_names.cbegin(), it)));
+      continue;
     }
-    group_by_indices.push_back(std::distance(child_column_names.begin(), it));
+
+    auto uit = std::find(child_result.unqual_column_names.cbegin(),
+                         child_result.unqual_column_names.cend(), col_name);
+    if (uit != child_result.unqual_column_names.cend()) {
+      group_by_indices.push_back(static_cast<size_t>(
+          std::distance(child_result.unqual_column_names.cbegin(), uit)));
+      continue;
+    }
+
+    return ExecutionResult::Error(Status::ExecutionError(
+        "GROUP BY column '" + col_name + "' not found in result set"));
   }
 
   // Find indices for aggregate columns
-  std::vector<std::pair<std::string, size_t>> aggregate_info;  // (function_name, column_index)
-  aggregate_info.reserve(aggregates.size());  // OPTIMIZATION: Reserve capacity
+  std::vector<size_t> agg_col_idx;
+  agg_col_idx.reserve(aggregates.size());
   for (const auto& agg : aggregates) {
     if (agg.column_name == "*") {
-      // COUNT(*) doesn't need a specific column
-      aggregate_info.push_back({agg.function_name, SIZE_MAX});
+      agg_col_idx.push_back(SIZE_MAX);
     } else {
-      auto it = std::find(child_column_names.begin(), child_column_names.end(), agg.column_name);
-      if (it == child_column_names.end()) {
-        return ExecutionResult::Error(Status::ExecutionError(
-            "Aggregate column '" + agg.column_name + "' not found in result set"));
+      auto it = std::find(child_column_names.cbegin(), child_column_names.cend(),
+                          agg.column_name);
+      if (it != child_column_names.cend()) {
+        agg_col_idx.push_back(
+            static_cast<size_t>(std::distance(child_column_names.cbegin(), it)));
+        continue;
       }
-      aggregate_info.push_back({agg.function_name, std::distance(child_column_names.begin(), it)});
+
+      auto uit = std::find(child_result.unqual_column_names.cbegin(),
+                           child_result.unqual_column_names.cend(),
+                           agg.column_name);
+      if (uit != child_result.unqual_column_names.cend()) {
+        agg_col_idx.push_back(static_cast<size_t>(
+            std::distance(child_result.unqual_column_names.cbegin(), uit)));
+        continue;
+      }
+
+      return ExecutionResult::Error(Status::ExecutionError(
+          "Aggregate column '" + agg.column_name + "' not found in result set"));
     }
   }
 
-  // Group rows and compute aggregates
+  // Group rows and compute aggregates — iterate result_rows directly (no GetRows() copy).
+  // For join results, we must materialize first since data is in join_tuples, not result_rows.
+  if (child_result.is_join_result && child_result.join_metadata) {
+    auto materialized = child_result.MaterializeJoinResult();
+    child_result.is_join_result = false;
+    child_result.join_tuples.clear();
+    child_result.join_metadata.reset();
+    child_result.schema = nullptr;
+    child_result.result_rows.clear();
+    child_result.result_rows.reserve(materialized.size());
+    for (auto& row_vals : materialized) {
+      child_result.result_rows.push_back(ResultRow::FromValues(std::move(row_vals)));
+    }
+    child_result.rows_affected = child_result.result_rows.size();
+  }
+  
+  // Build projection map for correct column access on row_ptr results.
+  auto proj_map = child_result.BuildProjectionMap();
   std::unordered_map<std::string, std::vector<AggregateState>> groups;
   std::unordered_map<std::string, std::vector<type::Value>> group_key_values;
-
-  for (const auto& row : child_rows) {
-    // Extract group by values
-    std::vector<type::Value> group_values;
-    group_values.reserve(group_by_indices.size());  // OPTIMIZATION: Reserve capacity
-    for (size_t idx : group_by_indices) {
-      group_values.push_back(row[idx]);
+  Debug("result rows size is %lu", child_result.result_rows.size());
+  if (group_by_columns.empty()) {
+    groups["__global__"] = std::vector<AggregateState>(aggregates.size());
+    group_key_values["__global__"] = {};
+  }
+  for (const auto& result_row : child_result.result_rows) {
+    std::string group_key;
+    if (group_by_columns.empty()) {
+      group_key = "__global__";
+    } else {
+      group_key = MakeGroupKeyFromRow(result_row, group_by_indices, child_result, proj_map);
     }
-    
-    std::string group_key = MakeGroupKey(group_values);
     
     // Initialize aggregate states for this group if needed
     if (groups.find(group_key) == groups.end()) {
       groups[group_key] = std::vector<AggregateState>(aggregates.size());
-      group_key_values[group_key] = group_values;
+      // Copy group-by values only once per unique group
+      std::vector<type::Value> group_values;
+      group_values.reserve(group_by_indices.size());
+      for (size_t idx : group_by_indices) {
+        group_values.push_back(child_result.GetProjectedValue(result_row, idx, proj_map).Copy());
+      }
+      group_key_values[group_key] = std::move(group_values);
     }
     
-    // Update aggregate states
-    for (size_t i = 0; i < aggregate_info.size(); i++) {
-      const auto& [func_name, col_idx] = aggregate_info[i];
-      
-      if (func_name == "COUNT") {
-        groups[group_key][i].count++;
-      } else if (col_idx != SIZE_MAX) {
-        groups[group_key][i].Update(row[col_idx]);
+    // Update aggregate states — GetProjectedValue() returns const Value& (zero-copy)
+    for (size_t i = 0; i < agg_col_idx.size(); i++) {
+      if (agg_col_idx[i] == SIZE_MAX) {
+        groups[group_key][i].Update(type::Value(type::TypeId::INTEGER, 1), aggregates[i].distinct, aggregates[i].function_name);
+      } else {
+        groups[group_key][i].Update(child_result.GetProjectedValue(result_row, agg_col_idx[i], proj_map), aggregates[i].distinct, aggregates[i].function_name);
       }
     }
   }
@@ -192,7 +265,12 @@ ExecutionResult AggregateExecutor::Execute(const QueryContext& context) {
 
   // Add aggregate column names
   for (const auto& agg : aggregates) {
-    std::string agg_name = agg.function_name + "(" + agg.column_name + ")";
+    std::string agg_name;
+    if (agg.distinct) {
+      agg_name = agg.function_name + "(DISTINCT " + agg.column_name + ")";
+    } else {
+      agg_name = agg.function_name + "(" + agg.column_name + ")";
+    }
     result_column_names.push_back(agg_name);
   }
 
@@ -210,19 +288,34 @@ ExecutionResult AggregateExecutor::Execute(const QueryContext& context) {
     // Add aggregate values
     for (size_t i = 0; i < agg_states.size(); i++) {
       const auto& state = agg_states[i];
-      const auto& [func_name, col_idx] = aggregate_info[i];
+      const auto& func_name = aggregates[i].function_name;
+      bool is_distinct = aggregates[i].distinct;
       
       if (func_name == "COUNT") {
-        result_row.push_back(type::Value(type::TypeId::INTEGER, static_cast<int32_t>(state.count)));
+        int32_t count_val = is_distinct 
+            ? static_cast<int32_t>(state.distinct_set.size())
+            : static_cast<int32_t>(state.count);
+        result_row.push_back(type::Value(type::TypeId::INTEGER, count_val));
       } else if (func_name == "SUM") {
-        result_row.push_back(type::Value(type::TypeId::DECIMAL, state.sum));
+          if (state.count == 0)
+            result_row.push_back(type::Value());
+          else
+            result_row.push_back(type::Value(type::TypeId::DECIMAL, state.sum));
       } else if (func_name == "AVG") {
-        double avg = state.count > 0 ? state.sum / state.count : 0.0;
-        result_row.push_back(type::Value(type::TypeId::DECIMAL, avg));
+        if (state.count == 0)
+            result_row.push_back(type::Value());
+        else
+            result_row.push_back(type::Value(type::TypeId::DECIMAL, state.sum / state.count));
       } else if (func_name == "MIN") {
-        result_row.push_back(state.min_val);
+          if (!state.initialized)
+            result_row.push_back(type::Value());
+          else
+            result_row.push_back(state.min_val);
       } else if (func_name == "MAX") {
-        result_row.push_back(state.max_val);
+        if (!state.initialized)
+          result_row.push_back(type::Value());
+        else
+          result_row.push_back(state.max_val);
       } else {
         return ExecutionResult::Error(Status::ExecutionError(
             "Unsupported aggregate function: " + func_name));
@@ -232,7 +325,9 @@ ExecutionResult AggregateExecutor::Execute(const QueryContext& context) {
     result_rows.push_back(std::move(result_row));
   }
 
-  return ExecutionResult::SelectSuccess(std::move(result_rows), std::move(result_column_names));
+  auto result = ExecutionResult::SelectSuccess(std::move(result_rows), std::move(result_column_names));
+  result.snapshot_source_rows = std::move(saved_snapshot_sources);
+  return result;
 }
 
 }  // namespace executor

@@ -196,6 +196,9 @@ transaction_status_t SQLNewOrderSequential::Execute(SyncClient &client) {
       if (w_id != o_ol_supply_w_ids[ol_number]) {
         s_row.set_remote_cnt(s_row.get_remote_cnt() + 1);
       }
+      if(s_row.get_quantity() < 10) {
+        Warning("Srow quantity is %lu", s_row.get_quantity());
+      }
       statement = fmt::format("UPDATE {} SET s_quantity = {}, s_ytd = {}, s_order_cnt = {}, s_remote_cnt = {} WHERE s_i_id = {} AND s_w_id = {}",
           STOCK_TABLE, s_row.get_quantity(), s_row.get_ytd(), s_row.get_order_cnt(), s_row.get_remote_cnt(), o_ol_i_ids[ol_number], o_ol_supply_w_ids[ol_number]);
       client.Write(statement, queryResult, timeout); 

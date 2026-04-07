@@ -6,6 +6,7 @@
 #include "../planner/index_scan_plan.h"
 #include "../planner/limit_plan.h"
 #include <algorithm>
+#include <cstdint>
 #include <iostream>
 
 namespace sharddb {
@@ -60,6 +61,26 @@ ExecutionResult OrderByExecutor::Execute(const QueryContext& context) {
     return child_result;  // Propagate error
   }
 
+  if(child_result.result_rows.size() == 0) {
+    // empty result
+    return child_result;
+  }
+
+  // For join results, materialize into result_rows first
+  if (child_result.is_join_result && child_result.join_metadata) {
+    auto materialized = child_result.MaterializeJoinResult();
+    child_result.is_join_result = false;
+    child_result.join_tuples.clear();
+    child_result.join_metadata.reset();
+    child_result.schema = nullptr;
+    child_result.result_rows.clear();
+    child_result.result_rows.reserve(materialized.size());
+    for (auto& row_vals : materialized) {
+      child_result.result_rows.push_back(ResultRow::FromValues(std::move(row_vals)));
+    }
+    child_result.rows_affected = child_result.result_rows.size();
+  }
+
   // Get column indices for ordering
   const auto& column_names = child_result.column_names;
   std::vector<std::pair<size_t, planner::OrderByDirection>> order_specs;
@@ -75,37 +96,74 @@ ExecutionResult OrderByExecutor::Execute(const QueryContext& context) {
     order_specs.push_back({col_idx, order_col.direction});
   }
 
-  // Sort the result rows
-  auto sorted_rows = child_result.GetRows();  // Materialize rows from ResultRow format
-  
-  std::stable_sort(sorted_rows.begin(), sorted_rows.end(),
-      [&order_specs](const std::vector<type::Value>& row1, const std::vector<type::Value>& row2) {
-        // Compare rows based on order specifications
-        for (const auto& [col_idx, direction] : order_specs) {
-          const auto& val1 = row1[col_idx];
-          const auto& val2 = row2[col_idx];
-          
-          // Check if values are equal
-          if (val1.CompareEquals(val2) == CmpBool::CmpTrue) {
-            continue;  // Equal, check next column
-          }
-          
-          // Not equal - determine order
-          bool val1_less = val1.CompareLessThan(val2) == CmpBool::CmpTrue;
-          
-          if (direction == planner::OrderByDirection::ASC) {
-            return val1_less;
-          } else {
-            return !val1_less;
-          }
-        }
-        return false;  // All columns equal
-      });
+  // Sort result_rows in-place — avoids materializing Values.
+  // Use GetProjectedValue for proper column mapping on row_ptr results.
+  auto& rows = child_result.result_rows;
+  auto proj_map = child_result.BuildProjectionMap();
 
-  // Return sorted result
-  return ExecutionResult::SelectSuccess(
-      std::move(sorted_rows),
-      std::move(child_result.column_names));
+  auto row_less = [&order_specs, &child_result, &proj_map](const ResultRow& row1, const ResultRow& row2) {
+    for (const auto& [col_idx, direction] : order_specs) {
+      const auto& val1 = child_result.GetProjectedValue(row1, col_idx, proj_map);
+      const auto& val2 = child_result.GetProjectedValue(row2, col_idx, proj_map);
+
+      if (val1.CompareEquals(val2) == CmpBool::CmpTrue) {
+        continue;
+      }
+
+      bool val1_less = val1.CompareLessThan(val2) == CmpBool::CmpTrue;
+      if (direction == planner::OrderByDirection::ASC) {
+        return val1_less;
+      }
+      return !val1_less;
+    }
+    return false;
+  };
+
+  // Top-N path: ORDER BY fused with LIMIT/OFFSET.
+  // Keep only (offset + limit) best rows, then trim offset and final limit.
+  if (plan_->HasTopN()) {
+    uint64_t limit_u64 = plan_->GetTopNLimit();
+    uint64_t offset_u64 = plan_->GetTopNOffset();
+
+    size_t offset = static_cast<size_t>(offset_u64);
+    size_t needed = rows.size();
+    if (limit_u64 != UINT64_MAX) {
+      size_t limit = static_cast<size_t>(limit_u64);
+      if (offset >= rows.size()) {
+        rows.clear();
+        child_result.rows_affected = 0;
+        return std::move(child_result);
+      }
+      needed = std::min(rows.size(), offset + limit);
+    }
+
+    // Partial sort first N rows only, then fully order that prefix.
+    if (needed < rows.size()) {
+      std::partial_sort(rows.begin(), rows.begin() + needed, rows.end(), row_less);
+      rows.erase(rows.begin() + needed, rows.end());
+    } else {
+      std::stable_sort(rows.begin(), rows.end(), row_less);
+    }
+
+    // Apply offset and final limit inside ORDER BY (fused plan).
+    size_t start = std::min(offset, rows.size());
+    if (start > 0) {
+      rows.erase(rows.begin(), rows.begin() + start);
+    }
+    if (limit_u64 != UINT64_MAX) {
+      size_t limit = static_cast<size_t>(limit_u64);
+      if (rows.size() > limit) {
+        rows.erase(rows.begin() + limit, rows.end());
+      }
+    }
+    child_result.rows_affected = rows.size();
+    return std::move(child_result);
+  }
+
+  std::stable_sort(rows.begin(), rows.end(), row_less);
+
+  // Return the child result directly — result_rows are now sorted in-place
+  return std::move(child_result);
 }
 
 }  // namespace executor

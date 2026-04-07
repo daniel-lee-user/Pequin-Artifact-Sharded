@@ -6,42 +6,10 @@
 #include "../planner/seq_scan_plan.h"
 #include "../type/value_factory.h"
 #include <iostream>
+#include <string>
 
 namespace sharddb {
 namespace parser {
-
-// Helper function to convert hsql::Expr to Value
-static type::Value ExprToValue(const hsql::Expr* expr) {
-  using namespace type;
-  
-  if (!expr) {
-    // Return safe placeholder for NULL
-    return Value(TypeId::INTEGER, 0);
-  }
-
-  switch (expr->type) {
-    case hsql::kExprLiteralInt:
-      return ValueFactory::GetIntegerValue(static_cast<int32_t>(expr->ival));
-    
-    case hsql::kExprLiteralFloat:
-      return ValueFactory::GetDecimalValue(expr->fval);
-    
-    case hsql::kExprLiteralString:
-      if (expr->name) {
-        return ValueFactory::GetVarcharValue(std::string(expr->name));
-      }
-      return ValueFactory::GetNullValueByType(TypeId::VARCHAR);
-    
-    case hsql::kExprLiteralNull:
-      // Return INTEGER NULL instead of INVALID
-      return ValueFactory::GetNullValueByType(TypeId::INTEGER);
-    
-    default:
-      // For unsupported expression types, return INTEGER null instead of crashing
-      std::cerr << "Warning: Unsupported expression type in INSERT, treating as NULL INTEGER" << std::endl;
-      return ValueFactory::GetNullValueByType(TypeId::INTEGER);
-  }
-}
 
 std::unique_ptr<planner::AbstractPlan> StatementTranslator::TranslateInsert(const hsql::InsertStatement* stmt) {
   if (!stmt) return nullptr;
@@ -49,7 +17,7 @@ std::unique_ptr<planner::AbstractPlan> StatementTranslator::TranslateInsert(cons
   // Get table name
   std::string table_name = stmt->tableName ? stmt->tableName : "";
   if (table_name.empty()) {
-    std::cerr << "Error: INSERT statement has no table name" << std::endl;
+    Warning("Error: INSERT statement has no table name");
     return nullptr;
   }
 
@@ -77,7 +45,7 @@ std::unique_ptr<planner::AbstractPlan> StatementTranslator::TranslateInsert(cons
     }
     all_values.push_back(std::move(row_values));
   } else if (stmt->type == hsql::kInsertSelect) {
-    std::cerr << "Error: INSERT ... SELECT not yet supported" << std::endl;
+    Warning("Error: INSERT ... SELECT not yet supported");
     return nullptr;
   }
 
@@ -95,7 +63,7 @@ std::unique_ptr<planner::AbstractPlan> StatementTranslator::TranslateUpdate(cons
   // Get table name
   std::string table_name = stmt->table->name ? stmt->table->name : "";
   if (table_name.empty()) {
-    std::cerr << "Error: UPDATE statement has no table name" << std::endl;
+    Warning("Error: UPDATE statement has no table name");
     return nullptr;
   }
 
@@ -115,7 +83,7 @@ std::unique_ptr<planner::AbstractPlan> StatementTranslator::TranslateUpdate(cons
   }
 
   if (update_columns.empty()) {
-    std::cerr << "Error: UPDATE has no columns to update" << std::endl;
+    Warning("Error: UPDATE has no columns to update");
     return nullptr;
   }
 
@@ -124,7 +92,7 @@ std::unique_ptr<planner::AbstractPlan> StatementTranslator::TranslateUpdate(cons
   if (stmt->where) {
     auto predicate_expr = BuildPredicateExpression(stmt->where);
     if (!predicate_expr) {
-      std::cerr << "Error: Failed to build predicate expression from WHERE clause" << std::endl;
+      Warning("Error: Failed to build predicate expression from WHERE clause");
       return nullptr;
     }
     
@@ -159,7 +127,7 @@ std::unique_ptr<planner::AbstractPlan> StatementTranslator::TranslateDelete(cons
   // Get table name
   std::string table_name = stmt->tableName ? stmt->tableName : "";
   if (table_name.empty()) {
-    std::cerr << "Error: DELETE statement has no table name" << std::endl;
+    Warning("Error: DELETE statement has no table name");
     return nullptr;
   }
 
@@ -168,7 +136,7 @@ std::unique_ptr<planner::AbstractPlan> StatementTranslator::TranslateDelete(cons
   if (stmt->expr) {
     auto predicate_expr = BuildPredicateExpression(stmt->expr);
     if (!predicate_expr) {
-      std::cerr << "Error: Failed to build predicate expression from WHERE clause" << std::endl;
+      Warning("Error: Failed to build predicate expression from WHERE clause");
       return nullptr;
     }
     
@@ -180,7 +148,7 @@ std::unique_ptr<planner::AbstractPlan> StatementTranslator::TranslateDelete(cons
         std::vector<std::string>{}  // Select all columns
     );
   } else {
-    std::cerr << "Error: DELETE requires a WHERE clause" << std::endl;
+    Warning("Error: DELETE requires a WHERE clause");
     return nullptr;
   }
 

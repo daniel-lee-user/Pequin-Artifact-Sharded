@@ -9,6 +9,7 @@ namespace planner {
 struct AggregateTerm {
   std::string function_name;  // e.g., "SUM", "COUNT"
   std::string column_name;
+  bool distinct = false;       // e.g., COUNT(DISTINCT col)
 };
 
 class AggregatePlan : public AbstractPlan {

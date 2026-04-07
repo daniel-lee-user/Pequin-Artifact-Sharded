@@ -398,6 +398,7 @@ DEFINE_bool(pequin_use_semantic_cc, true, "use SemanticCC"); //Non-semantic mode
 //TODO: parameterize these.
 DEFINE_uint64(pequin_monotonicity_grace, 5, "(ms) FIRST graceperiod for writes that arrive out of order (to account for clock skew and varying TX execution times)");
 DEFINE_uint64(pequin_non_monotonicity_grace, 20, "(ms) SECOND graceperiod for writes that arrive out of order (to account for clock skew and varying TX execution times)");
+DEFINE_uint64(pequin_left_join_threshold, 512, "number of rows for which the join does not do predicate pushdown and filter right table, and just attempts to do nested join on left table results. Works well when left join results map directly to right table 1:1");
 
 DEFINE_bool(pequin_use_col_versions, false, "use col versions for updates instead of table version"); //TODO: Don't ever use this with SemanticCC, not useful.
 DEFINE_bool(pequin_use_active_read_set, true, "store only keys that are Active w.r.t. to query predicate");
@@ -405,6 +406,10 @@ DEFINE_bool(pequin_use_active_read_set, true, "store only keys that are Active w
 DEFINE_bool(pequin_simulate_replica_failure, false, "simulate failure at replica 0");
 DEFINE_bool(pequin_simulate_inconsistency, false, "skip applying writes at 2 out of 6 replicas to create inconsistent state that requires sync.");
 DEFINE_bool(pequin_disable_prepare_visibility, false, "do not make prepared writes visible.");
+DEFINE_bool(use_sharded_db, false, "use sharded db layer instead of peloton");
+DEFINE_bool(pequin_enable_query_profiling, false, "enable query profiling");
+DEFINE_uint64(pequin_query_profiling_report_every, 1000, "print query profiling summary every N queries");
+DEFINE_uint64(pequin_query_profiling_slow_threshold_us, 5000, "log query text when latency exceeds this threshold (microseconds)");
 
 //Baseline settings
 DEFINE_string(bftsmart_codebase_dir, "", "path to directory containing bftsmart configurations");
@@ -702,7 +707,7 @@ int main(int argc, char **argv) {
       TableWriter table_writer(FLAGS_data_file_path, false);
 
       //Set up a bunch of Tables: Num_tables many; with num_items...
-      const std::vector<std::pair<std::string, std::string>> &column_names_and_types = {{"key", "INT"}, {"value", (FLAGS_value_size < 0 ? "INT" : "VARCHAR")}}; //switch value type depending on FLAG
+      const std::vector<std::pair<std::string, std::string>> &column_names_and_types = {{"rwkey", "INT"}, {"value", (FLAGS_value_size < 0 ? "INT" : "VARCHAR(255)")}}; //switch value type depending on FLAG
       const std::vector<uint32_t> &primary_key_col_idx = {0};
           //Create Table
           
@@ -845,7 +850,11 @@ int main(int argc, char **argv) {
                                                  FLAGS_pequin_use_semantic_cc,
                                                  FLAGS_pequin_use_active_read_set,
                                                  FLAGS_pequin_monotonicity_grace,
-                                                 FLAGS_pequin_non_monotonicity_grace);
+                                                 FLAGS_pequin_non_monotonicity_grace,
+                                                 FLAGS_pequin_enable_query_profiling,
+                                                 FLAGS_pequin_query_profiling_report_every,
+                                                 FLAGS_pequin_query_profiling_slow_threshold_us,
+                                                 FLAGS_pequin_left_join_threshold);
 
       pequinstore::Parameters params(FLAGS_indicus_sign_messages,
                                       FLAGS_indicus_validate_proofs, FLAGS_indicus_hash_digest,
@@ -866,7 +875,8 @@ int main(int argc, char **argv) {
 																		  FLAGS_indicus_replica_gossip,
                                       FLAGS_indicus_sign_client_proposals,
                                       FLAGS_indicus_rts_mode,
-                                      query_params);
+                                      query_params,
+                                      FLAGS_use_sharded_db);
 
       Debug("Starting new server object");
       Notice("FILE PATH: %s", FLAGS_data_file_path.c_str());
@@ -1338,6 +1348,12 @@ void Cleanup(int signal) {
   if (FLAGS_stats_file.size() > 0) {
     server->GetStats().ExportJSON(FLAGS_stats_file);
   }
+  // Stop the transport (and its worker threads) BEFORE destroying the server
+  // so that no in-flight operations access freed catalog/index data structures.
+  Notice("Stopping transport.");
+  if (tport != nullptr) {
+    tport->Stop();
+  }
   Notice("Freeing server.");
   if (server != nullptr) {
     delete server;
@@ -1351,7 +1367,6 @@ void Cleanup(int signal) {
   }
   Notice("Freeing transport.");
   if (tport != nullptr) {
-    tport->Stop();
     delete tport;
     tport = nullptr;
   }

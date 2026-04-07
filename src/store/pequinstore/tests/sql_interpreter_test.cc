@@ -65,7 +65,11 @@ static QueryParameters query_params(true,
                                   false,    //  FLAGS_pequin_use_semantic_cc
                                    false,    // FLAGS_pequin_use_active_read_set
                                   0UL,       // FLAGS_pequin_monotonicity_grace
-                                  0UL        // FLAGS_pequin_non_monotonicity_grace
+                                  0UL,        // FLAGS_pequin_non_monotonicity_grace
+                                  false,      // FLAGS_pequin_enable_query_profiling
+                                  1000UL,     // FLAGS_pequin_query_profiling_report_every
+                                  5000UL,     // FLAGS_pequin_query_profiling_slow_threshold_us
+                                  0UL         // FLAGS_pequin_left_join_threshold
                                   );
 
 static DefaultSQLPartitioner dummy_part;

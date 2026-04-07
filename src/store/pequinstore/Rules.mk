@@ -13,26 +13,32 @@ PROTOS += $(addprefix $(d), query-proto.proto)
 LIB-pequin-common := $(LIB-store-backend-sql-encoding) $(o)common.o $(o)snapshot_mgr.o $(o)sql_interpreter.o
 
 
-SRCS += $(addprefix $(d), table_store_interface_peloton.cc table_store_interface_toy.cc) # table_store_interface_old.cc)
+SRCS += $(addprefix $(d), table_store_interface_peloton.cc table_store_interface_sharded.cc table_store_interface_toy.cc) # table_store_interface_old.cc)
 #LIB-table-store-interface := $(o)table_store_interface_peloton.o $(o)table_store_interface_toy.o 
 LIB-query-engine := $(LIB-binder) $(LIB-catalog) $(LIB-common) $(LIB-concurrency) $(LIB-executor) $(LIB-expression) $(LIB-function) \
 	$(LIB-gc) $(LIB-index) $(LIB-murmur) $(LIB-optimizer) $(LIB-parser) $(LIB-planner) $(LIB-settings) $(LIB-storage) $(LIB-threadpool) $(LIB-traffic-cop) \
 	$(LIB-type) $(LIB-trigger) $(LIB-util)
 
+# Sharded query engine libraries (relative path from store/pequinstore/)
+LIB-sharded-query := $(LIB-sharded-query-catalog) $(LIB-sharded-query-common) $(LIB-sharded-query-executor) \
+	$(LIB-sharded-query-function) $(LIB-sharded-query-index) $(LIB-sharded-query-parser) \
+	$(LIB-sharded-query-pipeline) $(LIB-sharded-query-planner) $(LIB-sharded-query-storage) \
+	$(LIB-sharded-query-translator) $(LIB-sharded-query-type) $(LIB-sharded-query-util) \
+	$(LIB-sharded-query-sqlparser)
 
 LIB-pequin-store := $(o)server.o $(o)server_fallback.o $(o)servertools.o $(o)querysync-server.o $(o)querysync-servertools.o $(o)querysync-tests.o \
 	$(o)concurrencycontrol.o $(o)concurrencycontrol_semantic.o $(LIB-latency) \
 	$(o)pequin-proto.o $(o)query-proto.o $(LIB-pequin-common) $(LIB-crypto) $(LIB-batched-sigs) $(LIB-bft-tapir-config) \
 	$(LIB-configuration) $(LIB-store-common) $(LIB-transport) $(o)phase1validator.o \
 	$(o)localbatchsigner.o $(o)sharedbatchsigner.o $(o)basicverifier.o $(o)localbatchverifier.o $(o)sharedbatchverifier.o \
-	$(LIB-query-engine) $(o)table_store_interface_peloton.o $(o)table_store_interface_toy.o #$(o)table_store_interface_old.o
+	$(LIB-query-engine) $(LIB-sharded-query) $(o)table_store_interface_peloton.o $(o)table_store_interface_sharded.o $(o)table_store_interface_toy.o #$(o)table_store_interface_old.o
 
 
 LIB-pequin-client := $(LIB-udptransport) \
 	$(LIB-store-frontend) $(LIB-store-common) $(o)pequin-proto.o $(o)query-proto.o\
 	$(o)shardclient.o $(o)querysync-client.o $(o)client.o $(LIB-bft-tapir-config) \
 	$(LIB-crypto) $(LIB-batched-sigs) $(LIB-pequin-common) $(o)phase1validator.o \
-	$(o)basicverifier.o $(o)localbatchverifier.o
+	$(o)basicverifier.o $(o)localbatchverifier.o $(LIB-sharded-query-sqlparser)
 
 
 LIB-proto := $(o)pequin-proto.o $(o)query-proto.o

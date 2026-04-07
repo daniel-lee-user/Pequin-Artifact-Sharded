@@ -190,9 +190,12 @@ class SQLTransformer {
         bool IsPoint(const std::string &_query, const std::string &table_name, bool relax = false) const; //Use this if we don't need the p_col_values.
 
         std::string GenerateLoadStatement(const std::string &table_name, const std::vector<std::vector<std::string>> &row_segment, int segment_no = 1);
+        std::vector<std::string> GenerateLoadStatementsSingleRow(const std::string &table_name, const std::vector<std::vector<std::string>> &row_segment, int segment_no = 1);
 ;        void GenerateTableWriteStatement(std::string &write_statement, std::string &delete_statement, const std::string &table_name, const TableWrite &table_write);
             void GenerateTableWriteStatement(std::string &write_statement, std::vector<std::string> &delete_statements, const std::string &table_name, const TableWrite &table_write);
+            void GenerateTableWriteStatementsSingleRow(std::vector<std::string> &write_statements, std::vector<std::string> &delete_statements, const std::string &table_name, const TableWrite &table_write);
         void GenerateTablePurgeStatement(std::string &purge_statement, const std::string &table_name, const TableWrite &table_write); 
+            void GenerateTablePurgeStatementsSingleRow(std::vector<std::string> &purge_statements, const std::string &table_name, const TableWrite &table_write);
             void GenerateTablePurgeStatement_DEPRECATED(std::string &purge_statement, const std::string &table_name, const TableWrite &table_write);
             void GenerateTablePurgeStatement_DEPRECATED(std::vector<std::string> &purge_statements, const std::string &table_name, const TableWrite &table_write);
 
