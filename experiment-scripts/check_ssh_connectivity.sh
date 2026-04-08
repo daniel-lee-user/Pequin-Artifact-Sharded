@@ -15,14 +15,22 @@ declare -a arr_clients=("client-0-0" "client-1-0" "client-2-0"
 USER="dhl001"
 EXP_NAME="pequin"
 CLIENTS_PER_SERVER=1
+NUM_SHARDS=1
 
-while getopts u:e:n: option; do
+while getopts u:e:n:s: option; do
 case "${option}" in
     u) USER=${OPTARG};;
     e) EXP_NAME=${OPTARG};;
     n) CLIENTS_PER_SERVER=${OPTARG};;
+    s) NUM_SHARDS=${OPTARG};;
 esac
 done
+
+if [ $NUM_SHARDS = 2 ]; then
+   arr_servers=("us-east-1-0" "us-east-1-1" "us-east-1-2" "eu-west-1-0" "eu-west-1-1" "eu-west-1-2" "ap-northeast-1-0" "ap-northeast-1-1" "ap-northeast-1-2" "us-west-1-0" "us-west-1-1" "us-west-1-2")
+   arr_clients=("client-0-0" "client-1-0" "client-2-0" "client-3-0" "client-4-0" "client-5-0" "client-6-0" "client-7-0" "client-8-0" "client-9-0" "client-10-0" "client-11-0")
+fi
+
 
 # Expand client list if CLIENTS_PER_SERVER > 1
 additional_clients=()
