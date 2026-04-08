@@ -42,21 +42,66 @@ class JoinPredicateUtil {
       const catalog::TableSchema* rps = nullptr;
 
       auto resolve = [&](const std::string& tq, const std::string& cn,
+                         bool prefer_left,
                          const storage::Row*& out_row, const catalog::TableSchema*& out_schema) {
         if (!tq.empty()) {
-          if (tq == left_table_name)  { out_row = left_row;  out_schema = left_schema; }
-          else if (tq == right_table_name) { out_row = right_row; out_schema = right_schema; }
+          bool same_schema_self_join =
+              (left_schema == right_schema) &&
+              (left_schema->GetColumnIndex(cn) >= 0) &&
+              (right_schema->GetColumnIndex(cn) >= 0);
+
+          if (same_schema_self_join) {
+            // In self-joins, parser qualifiers can be inconsistent; keep
+            // deterministic left/right binding by operand position.
+            if (prefer_left) {
+              out_row = left_row;
+              out_schema = left_schema;
+            } else {
+              out_row = right_row;
+              out_schema = right_schema;
+            }
+          } else if (tq == left_table_name) {
+            out_row = left_row;
+            out_schema = left_schema;
+          } else if (tq == right_table_name) {
+            out_row = right_row;
+            out_schema = right_schema;
+          } else {
+            // Fallback for cases where parser-qualified names don't match
+            // logical join-side names (e.g., alias normalization differences).
+            int il = left_schema->GetColumnIndex(cn);
+            int ir = right_schema->GetColumnIndex(cn);
+            if (il >= 0 && ir < 0)      { out_row = left_row;  out_schema = left_schema; }
+            else if (ir >= 0 && il < 0) { out_row = right_row; out_schema = right_schema; }
+            else if (il >= 0 && ir >= 0) {
+              if (prefer_left) {
+                out_row = left_row;
+                out_schema = left_schema;
+              } else {
+                out_row = right_row;
+                out_schema = right_schema;
+              }
+            }
+          }
         } else {
           int il = left_schema->GetColumnIndex(cn);
           int ir = right_schema->GetColumnIndex(cn);
           if (il >= 0 && ir < 0)      { out_row = left_row;  out_schema = left_schema; }
           else if (ir >= 0 && il < 0)  { out_row = right_row; out_schema = right_schema; }
-          else if (il >= 0 && ir >= 0) { out_row = left_row;  out_schema = left_schema; }
+          else if (il >= 0 && ir >= 0) {
+            if (prefer_left) {
+              out_row = left_row;
+              out_schema = left_schema;
+            } else {
+              out_row = right_row;
+              out_schema = right_schema;
+            }
+          }
         }
       };
 
-      resolve(col_comp->GetLeftTable(),  col_comp->GetLeftColumn(),  lpr, lps);
-      resolve(col_comp->GetRightTable(), col_comp->GetRightColumn(), rpr, rps);
+      resolve(col_comp->GetLeftTable(),  col_comp->GetLeftColumn(),  true, lpr, lps);
+      resolve(col_comp->GetRightTable(), col_comp->GetRightColumn(), false, rpr, rps);
 
       if (!lpr || !rpr || !lps || !rps) return false;
 

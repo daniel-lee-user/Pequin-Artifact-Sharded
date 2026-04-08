@@ -7,8 +7,8 @@ namespace seats_sql {
 
 const int MAX_NUM_FLIGHTS = 10;
 
-SQLFindFlights::SQLFindFlights(uint32_t timeout, std::mt19937 &gen, SeatsProfile &profile) :
-    SEATSSQLTransaction(timeout), gen(gen), profile(profile)
+SQLFindFlights::SQLFindFlights(uint32_t timeout, std::mt19937 &gen, SeatsProfile &profile, bool useReflexiveQueries) :
+    SEATSSQLTransaction(timeout, useReflexiveQueries), gen(gen), profile(profile)
     {
         std::cerr << "FIND_FLIGHTS" << std::endl;
         //TODO: Implement FindRandomAirport ID vs getRandomFlightId (pick random flight from cached flights)
@@ -75,35 +75,63 @@ transaction_status_t SQLFindFlights::Execute(SyncClient &client) {
 
     //GetFlights - up to 2 nearby airports
     if (nearby_airports.size() == 0){
-        query = fmt::format("SELECT f_id, f_al_id, f_depart_ap_id, f_depart_time, f_arrive_ap_id, f_arrive_time, al_name, al_iattr00, al_iattr01 FROM {}, {} " 
-                            "WHERE f_depart_ap_id = {} AND f_depart_time >= {} AND f_depart_time <= {} AND f_al_id = al_id AND f_arrive_ap_id = {} "
-                            "AND al_id = al_id " //REFLEXIVE ARG FOR DUMB PELOTON PLANNER
-                            "LIMIT {} ",
-                            FLIGHT_TABLE, AIRLINE_TABLE, depart_aid, start_time, end_time, arrive_aid, MAX_NUM_FLIGHTS);
+        if(useReflexiveQueries) {
+            query = fmt::format("SELECT f_id, f_al_id, f_depart_ap_id, f_depart_time, f_arrive_ap_id, f_arrive_time, al_name, al_iattr00, al_iattr01 FROM {}, {} " 
+                                "WHERE f_depart_ap_id = {} AND f_depart_time >= {} AND f_depart_time <= {} AND f_al_id = al_id AND f_arrive_ap_id = {} "
+                                "AND al_id = al_id " //REFLEXIVE ARG FOR DUMB PELOTON PLANNER
+                                "LIMIT {} ",
+                                FLIGHT_TABLE, AIRLINE_TABLE, depart_aid, start_time, end_time, arrive_aid, MAX_NUM_FLIGHTS);
+        } else {
+            query = fmt::format("SELECT f_id, f_al_id, f_depart_ap_id, f_depart_time, f_arrive_ap_id, f_arrive_time, al_name, al_iattr00, al_iattr01 FROM {}, {} " 
+                                "WHERE f_depart_ap_id = {} AND f_depart_time >= {} AND f_depart_time <= {} AND f_al_id = al_id AND f_arrive_ap_id = {} "
+                                "LIMIT {} ",
+                                FLIGHT_TABLE, AIRLINE_TABLE, depart_aid, start_time, end_time, arrive_aid, MAX_NUM_FLIGHTS);
+        }
     } 
     else if (nearby_airports.size() == 1){ 
-        query = fmt::format("SELECT f_id, f_al_id, f_depart_ap_id, f_depart_time, f_arrive_ap_id, f_arrive_time, al_name, al_iattr00, al_iattr01 FROM {}, {} " 
-                            "WHERE f_depart_ap_id = {} AND f_depart_time >= {} AND f_depart_time <= {} AND f_al_id = al_id " 
-                            "AND al_id = al_id ", //REFLEXIVE ARG FOR DUMB PELOTON PLANNER
-                            "AND (f_arrive_ap_id = {} OR f_arrive_ap_id = {}) LIMIT {}", 
-                            FLIGHT_TABLE, AIRLINE_TABLE, depart_aid, start_time, end_time, arrive_aid, nearby_airports[0], MAX_NUM_FLIGHTS);
+        if(useReflexiveQueries) {
+            query = fmt::format("SELECT f_id, f_al_id, f_depart_ap_id, f_depart_time, f_arrive_ap_id, f_arrive_time, al_name, al_iattr00, al_iattr01 FROM {}, {} " 
+                                "WHERE f_depart_ap_id = {} AND f_depart_time >= {} AND f_depart_time <= {} AND f_al_id = al_id " 
+                                "AND al_id = al_id ", //REFLEXIVE ARG FOR DUMB PELOTON PLANNER
+                                "AND (f_arrive_ap_id = {} OR f_arrive_ap_id = {}) LIMIT {}", 
+                                FLIGHT_TABLE, AIRLINE_TABLE, depart_aid, start_time, end_time, arrive_aid, nearby_airports[0], MAX_NUM_FLIGHTS);
+        } else {
+            query = fmt::format("SELECT f_id, f_al_id, f_depart_ap_id, f_depart_time, f_arrive_ap_id, f_arrive_time, al_name, al_iattr00, al_iattr01 FROM {}, {} " 
+                                "WHERE f_depart_ap_id = {} AND f_depart_time >= {} AND f_depart_time <= {} AND f_al_id = al_id ",
+                                "AND (f_arrive_ap_id = {} OR f_arrive_ap_id = {}) LIMIT {}", 
+                                FLIGHT_TABLE, AIRLINE_TABLE, depart_aid, start_time, end_time, arrive_aid, nearby_airports[0], MAX_NUM_FLIGHTS);
+        }
     }
     else{
-        query = fmt::format("SELECT f_id, f_al_id, f_depart_ap_id, f_depart_time, f_arrive_ap_id, f_arrive_time, al_name, al_iattr00, al_iattr01 FROM {}, {} "
-                            "WHERE f_depart_ap_id = {} AND f_depart_time >= {} AND f_depart_time <= {} AND f_al_id = al_id "
-                            "AND al_id = al_id ", //REFLEXIVE ARG FOR DUMB PELOTON PLANNER
-                            "AND (f_arrive_ap_id = {} OR f_arrive_ap_id = {} OR f_arrive_ap_id = {}) LIMIT {}", 
-                            FLIGHT_TABLE, AIRLINE_TABLE, depart_aid, start_time, end_time, arrive_aid, nearby_airports[0], nearby_airports[1], MAX_NUM_FLIGHTS);
+        if(useReflexiveQueries) {
+            query = fmt::format("SELECT f_id, f_al_id, f_depart_ap_id, f_depart_time, f_arrive_ap_id, f_arrive_time, al_name, al_iattr00, al_iattr01 FROM {}, {} "
+                                "WHERE f_depart_ap_id = {} AND f_depart_time >= {} AND f_depart_time <= {} AND f_al_id = al_id "
+                                "AND al_id = al_id ", //REFLEXIVE ARG FOR DUMB PELOTON PLANNER
+                                "AND (f_arrive_ap_id = {} OR f_arrive_ap_id = {} OR f_arrive_ap_id = {}) LIMIT {}", 
+                                FLIGHT_TABLE, AIRLINE_TABLE, depart_aid, start_time, end_time, arrive_aid, nearby_airports[0], nearby_airports[1], MAX_NUM_FLIGHTS);
+        } else {
+            query = fmt::format("SELECT f_id, f_al_id, f_depart_ap_id, f_depart_time, f_arrive_ap_id, f_arrive_time, al_name, al_iattr00, al_iattr01 FROM {}, {} "
+                                "WHERE f_depart_ap_id = {} AND f_depart_time >= {} AND f_depart_time <= {} AND f_al_id = al_id "
+                                "AND (f_arrive_ap_id = {} OR f_arrive_ap_id = {} OR f_arrive_ap_id = {}) LIMIT {}", 
+                                FLIGHT_TABLE, AIRLINE_TABLE, depart_aid, start_time, end_time, arrive_aid, nearby_airports[0], nearby_airports[1], MAX_NUM_FLIGHTS);
+        }
     }
 
     client.Query(query, queryResult, timeout);
 
     GetFlightsResultRow flight_row;
     //GetAirportInfo
-    std::string getAirportInfoQuery = "SELECT ap_code, ap_name, ap_city, ap_longitude, ap_latitude, co_id, co_name, co_code_2, co_code_3 "
-                                      "FROM {}, {} "
-                                      "WHERE ap_id = {} AND ap_co_id = co_id "
-                                      "AND co_id = co_id"; //REFLEXIVE ARG FOR DUMB PELOTON PLANNER
+    std::string getAirportInfoQuery = "";
+    if(useReflexiveQueries) {
+        getAirportInfoQuery = "SELECT ap_code, ap_name, ap_city, ap_longitude, ap_latitude, co_id, co_name, co_code_2, co_code_3 "
+                                        "FROM {}, {} "
+                                        "WHERE ap_id = {} AND ap_co_id = co_id "
+                                        "AND co_id = co_id"; //REFLEXIVE ARG FOR DUMB PELOTON PLANNER
+    } else {
+        getAirportInfoQuery = "SELECT ap_code, ap_name, ap_city, ap_longitude, ap_latitude, co_id, co_name, co_code_2, co_code_3 "
+                                        "FROM {}, {} "
+                                        "WHERE ap_id = {} AND ap_co_id = co_id ";
+    }
     std::vector<GetAirportInfoResultRow> airport_infos;
 
      // populate the infos of arriving / departing airports of flight

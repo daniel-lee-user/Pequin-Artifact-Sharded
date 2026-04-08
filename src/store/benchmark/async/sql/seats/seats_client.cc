@@ -19,10 +19,11 @@ SEATSSQLClient::SEATSSQLClient(SyncClient &client, Transport &transport, const s
       uint64_t id, uint64_t numRequests, uint64_t expDuration, uint64_t delay, uint64_t warmupSec,
       uint64_t cooldownSec, uint64_t tputInterval, uint32_t abortBackoff, bool retryAborted, 
       uint64_t maxBackoff, int64_t maxAttempts,
-      uint64_t timeout, const std::string &latencyFilename) :       
+      uint64_t timeout, bool useReflexiveQueries, const std::string &latencyFilename) :       
       SyncTransactionBenchClient(client, transport, id, numRequests,
         expDuration, delay, warmupSec, cooldownSec, tputInterval, abortBackoff,
-        retryAborted, maxBackoff, maxAttempts, timeout, latencyFilename), profile(id, scale_factor, gen) { 
+        retryAborted, maxBackoff, maxAttempts, timeout, latencyFilename), profile(id, scale_factor, gen),
+          useReflexiveQueries(useReflexiveQueries) { 
             gen.seed(id);
             started_workload = false;
 
@@ -50,11 +51,11 @@ SyncTransaction* SEATSSQLClient::GetNextTransaction() {
       if (profile.delete_reservations.empty()) 
         continue;
       last_op_ = "delete_reservation";
-      return new SQLDeleteReservation(GetTimeout(), gen, profile);
+      return new SQLDeleteReservation(GetTimeout(), gen, profile, useReflexiveQueries);
     } 
     else if (t_type <= (freq += FREQUENCY_FIND_FLIGHTS)) {
       last_op_ = "find_flight";
-      return new SQLFindFlights(GetTimeout(), gen, profile); 
+      return new SQLFindFlights(GetTimeout(), gen, profile, useReflexiveQueries); 
     } 
     else if (t_type <= (freq += FREQUENCY_FIND_OPEN_SEATS)) {
       last_op_ = "find_open_seats";
@@ -65,11 +66,11 @@ SyncTransaction* SEATSSQLClient::GetNextTransaction() {
         continue; 
       last_op_ = "new_reservation";
       int64_t r_id = ((int64_t) profile.seats_id | (profile.num_res_made++) << 32);
-      return new SQLNewReservation(GetTimeout(), gen, r_id, profile);
+      return new SQLNewReservation(GetTimeout(), gen, r_id, profile, useReflexiveQueries);
     } 
     else if (t_type <= (freq += FREQUENCY_UPDATE_CUSTOMER)) {
       last_op_ = "update_customer";
-      return new SQLUpdateCustomer(GetTimeout(), gen, profile);
+      return new SQLUpdateCustomer(GetTimeout(), gen, profile, useReflexiveQueries);
     } 
     else {
       Debug("Try Update_Res. Is empty? %d", profile.update_reservations.empty()); 

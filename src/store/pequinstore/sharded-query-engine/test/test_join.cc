@@ -450,7 +450,7 @@ int main() {
         OutputCapture capture;
         pipeline.ExecuteQuery("SELECT users.name, orders.order_id FROM users JOIN orders ON users.id = orders.user_id WHERE users.id > 0;", 48, 0);
         std::string output = capture.GetOutput();
-        AssertContains(output, "6 row", "Should return all 6 order-user combinations");
+        AssertContains(output, "5 row", "Should return all 5 visible order-user combinations");
     }
 
     PrintTestHeader("Test 30: Cartesian product (cross join without condition)");

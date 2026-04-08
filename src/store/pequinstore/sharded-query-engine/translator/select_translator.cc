@@ -7,10 +7,76 @@
 #include "../planner/join_plan.h"
 #include "../catalog/catalog.h"
 #include <iostream>
+#include <functional>
 #include <unordered_set>
 
 namespace sharddb {
 namespace parser {
+
+namespace {
+
+bool FlattenInnerJoinTree(const hsql::TableRef *ref,
+    std::vector<std::string> &table_names,
+    std::vector<const hsql::Expr *> &join_conditions,
+    bool &only_inner_or_cross) {
+  if (ref == nullptr) return false;
+
+  if (ref->type == hsql::kTableName) {
+    if (ref->name == nullptr) return false;
+    table_names.emplace_back(ref->name);
+    return true;
+  }
+
+  if (ref->type != hsql::kTableJoin || ref->join == nullptr) {
+    return false;
+  }
+
+  const hsql::JoinDefinition *j = ref->join;
+  if (j->type != hsql::kJoinInner && j->type != hsql::kJoinCross) {
+    only_inner_or_cross = false;
+    return false;
+  }
+
+  if (!FlattenInnerJoinTree(j->left, table_names, join_conditions,
+      only_inner_or_cross)) {
+    return false;
+  }
+  if (!FlattenInnerJoinTree(j->right, table_names, join_conditions,
+      only_inner_or_cross)) {
+    return false;
+  }
+
+  if (j->condition != nullptr) {
+    join_conditions.push_back(j->condition);
+  }
+  return true;
+}
+
+bool IsTrivialTrueCondition(const hsql::Expr *expr) {
+  if (expr == nullptr || expr->type != hsql::kExprOperator) return false;
+  if (expr->opType != hsql::kOpEquals) return false;
+  if (expr->expr == nullptr || expr->expr2 == nullptr) return false;
+
+  if (expr->expr->type == hsql::kExprLiteralInt &&
+      expr->expr2->type == hsql::kExprLiteralInt) {
+    return expr->expr->ival == expr->expr2->ival;
+  }
+
+  if (expr->expr->type == hsql::kExprLiteralFloat &&
+      expr->expr2->type == hsql::kExprLiteralFloat) {
+    return expr->expr->fval == expr->expr2->fval;
+  }
+
+  if (expr->expr->type == hsql::kExprLiteralString &&
+      expr->expr2->type == hsql::kExprLiteralString &&
+      expr->expr->name != nullptr && expr->expr2->name != nullptr) {
+    return std::string(expr->expr->name) == std::string(expr->expr2->name);
+  }
+
+  return false;
+}
+
+}  // namespace
 
 std::unique_ptr<planner::AbstractPlan> StatementTranslator::TranslateSelect(const hsql::SelectStatement* stmt) {
   using namespace planner;
@@ -24,6 +90,79 @@ std::unique_ptr<planner::AbstractPlan> StatementTranslator::TranslateSelect(cons
 
   // Check if this is an explicit JOIN query.
   if (stmt->fromTable->join) {
+    std::vector<std::string> joined_tables;
+    std::vector<const hsql::Expr *> join_conditions;
+    bool only_inner_or_cross = true;
+    bool flattened_inner = FlattenInnerJoinTree(stmt->fromTable, joined_tables,
+        join_conditions, only_inner_or_cross);
+
+    if (flattened_inner && only_inner_or_cross && joined_tables.size() >= 3) {
+      std::unique_ptr<planner::PredicateExpression> combined_predicate;
+        auto append_and = [](std::unique_ptr<planner::PredicateExpression> lhs,
+                   std::unique_ptr<planner::PredicateExpression> rhs)
+          -> std::unique_ptr<planner::PredicateExpression> {
+        if (!lhs) return rhs;
+        if (!rhs) return lhs;
+        return std::make_unique<planner::BinaryLogicalExpression>(
+            planner::PredicateExprType::LOGICAL_AND, std::move(lhs),
+            std::move(rhs));
+      };
+
+      for (const hsql::Expr *cond : join_conditions) {
+        auto on_pred = BuildPredicateExpression(cond);
+        if (!on_pred) {
+          Warning("Error: Failed to build JOIN ON predicate");
+          return nullptr;
+        }
+        combined_predicate = append_and(std::move(combined_predicate),
+            std::move(on_pred));
+      }
+
+      if (stmt->whereClause) {
+        auto where_pred = BuildPredicateExpression(stmt->whereClause);
+        if (!where_pred) {
+          Warning("Error: Failed to build WHERE predicate for JOIN");
+          return nullptr;
+        }
+        combined_predicate = append_and(std::move(combined_predicate),
+            std::move(where_pred));
+      }
+
+      std::unique_ptr<planner::AbstractPlan> left_scan_plan;
+      std::unique_ptr<planner::AbstractPlan> right_scan_plan;
+      std::vector<std::unique_ptr<planner::AbstractPlan>> extra_children;
+
+      if (catalog_) {
+        left_scan_plan = ScanPlanFactory::CreateScanPlan(
+            catalog_, joined_tables[0], nullptr, {}, {}, nullptr,
+            left_probe_nlj_threshold_);
+        right_scan_plan = ScanPlanFactory::CreateScanPlan(
+            catalog_, joined_tables[1], nullptr, {}, {}, nullptr,
+            left_probe_nlj_threshold_);
+        for (size_t i = 2; i < joined_tables.size(); ++i) {
+          extra_children.push_back(ScanPlanFactory::CreateScanPlan(
+              catalog_, joined_tables[i], nullptr, {}, {}, nullptr,
+              left_probe_nlj_threshold_));
+        }
+      }
+
+      auto join_plan = std::make_unique<planner::JoinPlan>(
+          planner::JoinType::INNER,
+          "", "",
+          joined_tables[0],
+          joined_tables[1],
+          std::move(combined_predicate),
+          std::move(extra_children),
+          nullptr);
+
+      if (left_scan_plan) join_plan->SetLeftChildPlan(std::move(left_scan_plan));
+      if (right_scan_plan) join_plan->SetRightChildPlan(std::move(right_scan_plan));
+
+      auto grouped_plan = WrapWithGroupByIfNeeded(std::move(join_plan), stmt);
+      auto ordered_plan = WrapWithOrderByIfNeeded(std::move(grouped_plan), stmt);
+      return WrapWithLimitIfNeeded(std::move(ordered_plan), stmt);
+    }
+
     auto* join = stmt->fromTable->join;
 
     planner::JoinType join_type;
@@ -66,13 +205,21 @@ std::unique_ptr<planner::AbstractPlan> StatementTranslator::TranslateSelect(cons
 
     std::string left_table = join->left->name;
     std::string right_table = join->right->name;
+    std::string left_ref_name =
+      (join->left->alias && join->left->alias->name && join->left->alias->name[0] != '\0')
+        ? join->left->alias->name : left_table;
+    std::string right_ref_name =
+      (join->right->alias && join->right->alias->name && join->right->alias->name[0] != '\0')
+        ? join->right->alias->name : right_table;
 
     std::unique_ptr<planner::PredicateExpression> on_predicate;
     if (join->condition) {
       on_predicate = BuildPredicateExpression(join->condition);
       if (!on_predicate) {
-        Warning("Error: Failed to build JOIN ON predicate");
-        return nullptr;
+        if (!IsTrivialTrueCondition(join->condition)) {
+          Warning("Error: Failed to build JOIN ON predicate");
+          return nullptr;
+        }
       }
     }
 
@@ -123,7 +270,7 @@ std::unique_ptr<planner::AbstractPlan> StatementTranslator::TranslateSelect(cons
     if (decompose_predicate && left_schema && right_schema) {
       DecomposeJoinPredicate(decompose_predicate.get(),
                              left_schema, right_schema,
-                             left_table, right_table,
+                             left_ref_name, right_ref_name,
                              left_parts, right_parts, join_keys, residual_parts);
 
       // Outer-join safety for ON pushdown:
@@ -214,23 +361,29 @@ std::unique_ptr<planner::AbstractPlan> StatementTranslator::TranslateSelect(cons
     auto left_filter = CombineWithAnd(left_parts);
     auto right_filter = CombineWithAnd(right_parts);
 
+    // For self-joins (same physical table on both sides), transitive
+    // propagation across aliases is unsafe and can leak one side's filters
+    // to the other side.
+    const planner::PredicateExpression* transitive_context =
+      (left_table == right_table) ? nullptr : decompose_predicate.get();
+
     std::unique_ptr<planner::AbstractPlan> left_scan_plan;
     std::unique_ptr<planner::AbstractPlan> right_scan_plan;
     if (catalog_) {
       left_scan_plan = ScanPlanFactory::CreateScanPlan(
           catalog_, left_table, left_filter ? left_filter->Clone() : nullptr,
-          left_proj_cols, {}, decompose_predicate.get(), left_probe_nlj_threshold_);
+        left_proj_cols, {}, transitive_context, left_probe_nlj_threshold_);
       right_scan_plan = ScanPlanFactory::CreateScanPlan(
           catalog_, right_table, right_filter ? right_filter->Clone() : nullptr,
-          right_proj_cols, {}, decompose_predicate.get(), left_probe_nlj_threshold_);
+        right_proj_cols, {}, transitive_context, left_probe_nlj_threshold_);
     }
 
     std::vector<std::unique_ptr<planner::AbstractPlan>> children;
     auto join_plan = std::make_unique<planner::JoinPlan>(
       join_type,
         "", "",
-        left_table,
-        right_table,
+        left_ref_name,
+        right_ref_name,
       std::move(join_predicate),
         std::move(children),
       std::move(where_for_join_plan));

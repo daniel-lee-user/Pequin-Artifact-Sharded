@@ -12,7 +12,7 @@ namespace seats_sql {
 
 class SQLDeleteReservation: public SEATSSQLTransaction {
     public: 
-        SQLDeleteReservation(uint32_t timeout, std::mt19937 &gen, SeatsProfile &profile);
+        SQLDeleteReservation(uint32_t timeout, std::mt19937 &gen, SeatsProfile &profile, bool useReflexiveQueries=true);
         virtual ~SQLDeleteReservation();
         virtual transaction_status_t Execute(SyncClient &client);
     private:

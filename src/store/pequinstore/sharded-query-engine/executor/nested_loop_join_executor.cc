@@ -19,7 +19,7 @@ void NestedLoopJoinExecutor::Execute(
   if (join_type == planner::JoinType::INNER) {
     for (const auto& ld : left_rows) {
       for (const auto& rd : right_rows) {
-        Debug("Predicate is %s", predicate->ToString().c_str());
+        Debug("Predicate is %s", predicate ? predicate->ToString().c_str() : "<null>");
         if (JoinPredicateUtil::Evaluate(ld.row_ptr, rd.row_ptr,
                                         left_schema, right_schema,
                                         left_table, right_table, predicate)) {

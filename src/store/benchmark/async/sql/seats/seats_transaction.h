@@ -35,8 +35,10 @@ void deserialize(T& t, std::unique_ptr<const query_result::QueryResult>& queryRe
 
 class SEATSSQLTransaction : public SyncTransaction {
     public: 
-        SEATSSQLTransaction(uint32_t timeout);
+        SEATSSQLTransaction(uint32_t timeout, bool useReflexiveQueries = true);
         virtual ~SEATSSQLTransaction();
+    protected:
+      bool useReflexiveQueries;
 };
 }
 

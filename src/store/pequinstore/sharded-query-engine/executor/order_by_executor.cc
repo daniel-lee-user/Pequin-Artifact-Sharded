@@ -2,9 +2,11 @@
 #include "seq_scan_executor.h"
 #include "index_scan_executor.h"
 #include "limit_executor.h"
+#include "join_executor.h"
 #include "../planner/seq_scan_plan.h"
 #include "../planner/index_scan_plan.h"
 #include "../planner/limit_plan.h"
+#include "../planner/join_plan.h"
 #include <algorithm>
 #include <cstdint>
 #include <iostream>
@@ -48,6 +50,11 @@ ExecutionResult OrderByExecutor::Execute(const QueryContext& context) {
       child_executor = std::make_unique<LimitExecutor>(limit_plan, catalog_);
       break;
     }
+    case planner::PlanType::Join: {
+      const auto* join_plan = static_cast<const planner::JoinPlan*>(child_plan);
+      child_executor = std::make_unique<JoinExecutor>(join_plan, catalog_);
+      break;
+    }
     // Add other plan types as needed
     default:
       return ExecutionResult::Error(Status::ExecutionError(
@@ -59,11 +66,6 @@ ExecutionResult OrderByExecutor::Execute(const QueryContext& context) {
   
   if (!child_result.IsSuccess()) {
     return child_result;  // Propagate error
-  }
-
-  if(child_result.result_rows.size() == 0) {
-    // empty result
-    return child_result;
   }
 
   // For join results, materialize into result_rows first
@@ -81,18 +83,54 @@ ExecutionResult OrderByExecutor::Execute(const QueryContext& context) {
     child_result.rows_affected = child_result.result_rows.size();
   }
 
+  if(child_result.result_rows.size() == 0) {
+    // empty result
+    return child_result;
+  }
+
   // Get column indices for ordering
   const auto& column_names = child_result.column_names;
   std::vector<std::pair<size_t, planner::OrderByDirection>> order_specs;
   
   for (const auto& order_col : order_columns) {
-    // Find column index
+    // Resolve ORDER BY column against fully-qualified and unqualified outputs.
     auto it = std::find(column_names.begin(), column_names.end(), order_col.column_name);
-    if (it == column_names.end()) {
+    size_t col_idx = 0;
+    bool found = false;
+
+    if (it != column_names.end()) {
+      col_idx = std::distance(column_names.begin(), it);
+      found = true;
+    } else {
+      std::string unqual = order_col.column_name;
+      size_t dot = unqual.rfind('.');
+      if (dot != std::string::npos && dot + 1 < unqual.size()) {
+        unqual = unqual.substr(dot + 1);
+      }
+
+      size_t match_idx = 0;
+      size_t match_count = 0;
+      for (size_t i = 0; i < child_result.unqual_column_names.size(); ++i) {
+        if (child_result.unqual_column_names[i] == unqual) {
+          ++match_count;
+          match_idx = i;
+        }
+      }
+
+      if (match_count == 1) {
+        col_idx = match_idx;
+        found = true;
+      } else if (match_count > 1) {
+        return ExecutionResult::Error(Status::ExecutionError(
+            "ORDER BY column '" + order_col.column_name + "' is ambiguous"));
+      }
+    }
+
+    if (!found) {
       return ExecutionResult::Error(Status::ExecutionError(
           "ORDER BY column '" + order_col.column_name + "' not found in result set"));
     }
-    size_t col_idx = std::distance(column_names.begin(), it);
+
     order_specs.push_back({col_idx, order_col.direction});
   }
 

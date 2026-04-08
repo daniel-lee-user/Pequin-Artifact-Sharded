@@ -11,7 +11,7 @@ namespace seats_sql {
 
 class SQLNewReservation:public SEATSSQLTransaction {
     public: 
-        SQLNewReservation(uint32_t timeout, std::mt19937 &gen, int64_t r_id, SeatsProfile &profile);
+        SQLNewReservation(uint32_t timeout, std::mt19937 &gen, int64_t r_id, SeatsProfile &profile, bool useReflexiveQueries = true);
         virtual ~SQLNewReservation();
         virtual transaction_status_t Execute(SyncClient &client);
     private:

@@ -17,7 +17,7 @@ class SEATSSQLClient : public SyncTransactionBenchClient {
       uint64_t id, uint64_t numRequests, uint64_t expDuration, uint64_t delay, uint64_t warmupSec,
       uint64_t cooldownSec, uint64_t tputInterval, uint32_t abortBackoff, bool retryAborted, 
       uint64_t maxBackoff, int64_t maxAttempts,
-      uint64_t timeout, const std::string &latencyFilename="");
+      uint64_t timeout, bool useReflexiveQueries, const std::string &latencyFilename="");
   virtual ~SEATSSQLClient();
   
  protected:
@@ -31,6 +31,7 @@ class SEATSSQLClient : public SyncTransactionBenchClient {
   std::string last_op_;
 
   SeatsProfile profile;
+  bool useReflexiveQueries;
 
 };
 

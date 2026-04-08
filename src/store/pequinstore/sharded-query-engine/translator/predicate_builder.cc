@@ -258,6 +258,9 @@ static int ClassifyPredicate(
     int rs = side(cc->GetRightTable(), cc->GetRightColumn());
     if (ls < 0 || rs < 0) return 4;
     if (ls == rs) {
+      // For self-joins, same-side classification is unsafe: parser alias
+      // resolution may collapse both sides to one alias. Keep as residual.
+      if (left_schema == right_schema) return 3;
       // Same-table comparison — treat as single-table filter
       // (e.g. s_i_id = s_i_id tautology)
       return ls;  // 0 or 1

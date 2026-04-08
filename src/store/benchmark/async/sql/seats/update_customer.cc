@@ -4,8 +4,8 @@
 
 namespace seats_sql {
 
-SQLUpdateCustomer::SQLUpdateCustomer(uint32_t timeout, std::mt19937 &gen, SeatsProfile &profile) 
-    : SEATSSQLTransaction(timeout), profile(profile) {
+SQLUpdateCustomer::SQLUpdateCustomer(uint32_t timeout, std::mt19937 &gen, SeatsProfile &profile, bool useReflexiveQueries) 
+    : SEATSSQLTransaction(timeout, useReflexiveQueries), profile(profile) {
 
         std::cerr << "UPDATE_CUSTOMER" << std::endl;
         c_id = profile.getRandomCustomerId();
@@ -80,9 +80,14 @@ transaction_status_t SQLUpdateCustomer::Execute(SyncClient &client) {
     int64_t base_airport = cr_row.c_base_ap_id;
 
     //GetBaseAirport
-    query = fmt::format("SELECT * FROM {}, {} WHERE ap_id = {} AND ap_co_id = co_id "
-                        "AND co_id = co_id", //REFLEXIVE ARG FOR DUMB PELOTON PLANNER
-                        AIRPORT_TABLE, COUNTRY_TABLE, base_airport);
+    if(useReflexiveQueries) {
+        query = fmt::format("SELECT * FROM {}, {} WHERE ap_id = {} AND ap_co_id = co_id "
+                            "AND co_id = co_id", //REFLEXIVE ARG FOR DUMB PELOTON PLANNER
+                            AIRPORT_TABLE, COUNTRY_TABLE, base_airport);
+    } else {
+        query = fmt::format("SELECT * FROM {}, {} WHERE ap_id = {} AND ap_co_id = co_id ",
+                            AIRPORT_TABLE, COUNTRY_TABLE, base_airport);
+    }
     client.Query(query, queryResult, timeout);
     if (queryResult->empty()) {
         Debug("No airport found for ap_id %d", base_airport);

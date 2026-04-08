@@ -2,9 +2,11 @@
 #include "seq_scan_executor.h"
 #include "index_scan_executor.h"
 #include "order_by_executor.h"
+#include "join_executor.h"
 #include "../planner/seq_scan_plan.h"
 #include "../planner/index_scan_plan.h"
 #include "../planner/order_by_plan.h"
+#include "../planner/join_plan.h"
 #include <cstdint>
 #include <iostream>
 
@@ -44,6 +46,11 @@ ExecutionResult LimitExecutor::Execute(const QueryContext& context) {
     case planner::PlanType::OrderBy: {
       const auto* order_by_plan = static_cast<const planner::OrderByPlan*>(child_plan);
       child_executor = std::make_unique<OrderByExecutor>(order_by_plan, catalog_);
+      break;
+    }
+    case planner::PlanType::Join: {
+      const auto* join_plan = static_cast<const planner::JoinPlan*>(child_plan);
+      child_executor = std::make_unique<JoinExecutor>(join_plan, catalog_);
       break;
     }
     // Add other plan types as needed

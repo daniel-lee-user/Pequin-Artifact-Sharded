@@ -5,8 +5,8 @@
 
 namespace seats_sql{
 
-SQLDeleteReservation::SQLDeleteReservation(uint32_t timeout, std::mt19937 &gen, SeatsProfile &profile) : 
-    SEATSSQLTransaction(timeout), gen_(&gen), profile(profile) {
+SQLDeleteReservation::SQLDeleteReservation(uint32_t timeout, std::mt19937 &gen, SeatsProfile &profile, bool useReflexiveQueries) : 
+    SEATSSQLTransaction(timeout, useReflexiveQueries), gen_(&gen), profile(profile) {
         
 
         UW_ASSERT(!profile.delete_reservations.empty());
@@ -68,9 +68,14 @@ transaction_status_t SQLDeleteReservation::Execute(SyncClient &client) {
         } else if (ff_c_id_str.size() > 0){ // && ff_al_id != NULL_ID) {
             //(B) Get Customer ID by Frequent Flyer Number
             has_al_id = true;
-            query = fmt::format("SELECT c_id, ff_al_id FROM {}, {} WHERE ff_c_id_str = '{}' AND ff_c_id = c_id "
-            "AND c_id = c_id", //REFLEXIVE ARGS TO SATISFY DUMB PELOTON PLANNER
-                                FREQUENT_FLYER_TABLE, CUSTOMER_TABLE, ff_c_id_str, ff_c_id_str);
+            if(useReflexiveQueries) {
+                query = fmt::format("SELECT c_id, ff_al_id FROM {}, {} WHERE ff_c_id_str = '{}' AND ff_c_id = c_id "
+                "AND c_id = c_id", //REFLEXIVE ARGS TO SATISFY DUMB PELOTON PLANNER
+                                    FREQUENT_FLYER_TABLE, CUSTOMER_TABLE, ff_c_id_str, ff_c_id_str);
+            } else {
+                query = fmt::format("SELECT c_id, ff_al_id FROM {}, {} WHERE ff_c_id_str = '{}' AND ff_c_id = c_id ",
+                                    FREQUENT_FLYER_TABLE, CUSTOMER_TABLE, ff_c_id_str, ff_c_id_str);
+            }
         } else {
             Debug("No way to get Customer ID");
             client.Abort(timeout);
@@ -89,12 +94,18 @@ transaction_status_t SQLDeleteReservation::Execute(SyncClient &client) {
     //Next, get the reservation information of the Customer (GetCustomerReservation)
     // query = fmt::format("SELECT c_sattr00, c_sattr02, c_sattr04, c_iattr00, c_iattr02, c_iattr04, c_iattr06, f_seats_left, r_id, r_seat, r_price, r_iattr00 FROM {}, {}, {} "
     //                     "WHERE c_id = {} AND c_id = r_c_id AND f_id = {} AND f_id = r_f_id", CUSTOMER_TABLE, FLIGHT_TABLE, RESERVATION_TABLE, c_id, f_id);
-   
-    query = fmt::format("SELECT c_sattr00, c_sattr02, c_sattr04, c_iattr00, c_iattr02, c_iattr04, c_iattr06, f_seats_left, r_id, r_seat, r_price, r_iattr00 FROM {}, {}, {} "
-                        "WHERE c_id = {} AND c_id = r_c_id "
-                        "AND f_id = {} AND f_id = r_f_id "
-                        "AND r_f_id = r_f_id", //REFLEXIVE ARGS TO SATISFY DUMB PELOTON PLANNER
-                        CUSTOMER_TABLE, FLIGHT_TABLE, RESERVATION_TABLE, c_id, f_id);
+    if(useReflexiveQueries) {
+        query = fmt::format("SELECT c_sattr00, c_sattr02, c_sattr04, c_iattr00, c_iattr02, c_iattr04, c_iattr06, f_seats_left, r_id, r_seat, r_price, r_iattr00 FROM {}, {}, {} "
+                            "WHERE c_id = {} AND c_id = r_c_id "
+                            "AND f_id = {} AND f_id = r_f_id "
+                            "AND r_f_id = r_f_id", //REFLEXIVE ARGS TO SATISFY DUMB PELOTON PLANNER
+                            CUSTOMER_TABLE, FLIGHT_TABLE, RESERVATION_TABLE, c_id, f_id);
+    } else {
+        query = fmt::format("SELECT c_sattr00, c_sattr02, c_sattr04, c_iattr00, c_iattr02, c_iattr04, c_iattr06, f_seats_left, r_id, r_seat, r_price, r_iattr00 FROM {}, {}, {} "
+            "WHERE c_id = {} AND c_id = r_c_id "
+            "AND f_id = {} AND f_id = r_f_id ",
+            CUSTOMER_TABLE, FLIGHT_TABLE, RESERVATION_TABLE, c_id, f_id);
+    }
                    
     client.Query(query, queryResult, timeout);
     //If there is no valid customer record, throw an abort  //Note: supposedly happens 5% of the time.

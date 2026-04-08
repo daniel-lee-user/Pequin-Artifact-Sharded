@@ -8,7 +8,7 @@ namespace seats_sql {
 
 class SQLUpdateCustomer:public SEATSSQLTransaction {
     public: 
-        SQLUpdateCustomer(uint32_t timeout, std::mt19937 &gen, SeatsProfile &profile);
+        SQLUpdateCustomer(uint32_t timeout, std::mt19937 &gen, SeatsProfile &profile, bool useReflexiveQueries = true);
         virtual ~SQLUpdateCustomer();
         virtual transaction_status_t Execute(SyncClient &client);
     private:

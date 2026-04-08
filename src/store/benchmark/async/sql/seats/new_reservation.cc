@@ -43,8 +43,8 @@ namespace seats_sql {
 
 //     }
 
-SQLNewReservation::SQLNewReservation(uint32_t timeout, std::mt19937 &gen, int64_t r_id, SeatsProfile &profile) : 
-    SEATSSQLTransaction(timeout), r_id(r_id), gen_(&gen), profile(profile) 
+SQLNewReservation::SQLNewReservation(uint32_t timeout, std::mt19937 &gen, int64_t r_id, SeatsProfile &profile, bool useReflexiveQueries) : 
+    SEATSSQLTransaction(timeout, useReflexiveQueries), r_id(r_id), gen_(&gen), profile(profile) 
 {
     has_reservation = false;
     while (!profile.insert_reservations.empty()) {
@@ -114,9 +114,14 @@ transaction_status_t SQLNewReservation::Execute(SyncClient &client) {
     client.Begin(timeout);
 
     // (1) Get Flight information. (GetFlight)
-    query = fmt::format("SELECT f_al_id, f_seats_left, al_iata_code, al_icao_code, al_call_sign, al_name, al_co_id FROM {}, {} WHERE f_id = {} AND f_al_id = al_id "
-                        "AND al_id = al_id", //REFLEXIVE ARG FOR DUMB PELOTON PLANNER 
-                        FLIGHT_TABLE, AIRLINE_TABLE, f_id); 
+    if(useReflexiveQueries) {
+        query = fmt::format("SELECT f_al_id, f_seats_left, al_iata_code, al_icao_code, al_call_sign, al_name, al_co_id FROM {}, {} WHERE f_id = {} AND f_al_id = al_id "
+                            "AND al_id = al_id", //REFLEXIVE ARG FOR DUMB PELOTON PLANNER 
+                            FLIGHT_TABLE, AIRLINE_TABLE, f_id); 
+    } else {
+        query = fmt::format("SELECT f_al_id, f_seats_left, al_iata_code, al_icao_code, al_call_sign, al_name, al_co_id FROM {}, {} WHERE f_id = {} AND f_al_id = al_id ",
+                            FLIGHT_TABLE, AIRLINE_TABLE, f_id); 
+    }
     //Peloton does not support `.*` semantics. Replaced by just getting a couple (not all) airline fields.
     //query = fmt::format("SELECT f_al_id, f_seats_left, {}.* FROM {}, {} WHERE f_id = {} AND f_al_id = al_id", AIRLINE_TABLE, FLIGHT_TABLE, AIRLINE_TABLE, f_id); 
     client.Query(query, timeout); 

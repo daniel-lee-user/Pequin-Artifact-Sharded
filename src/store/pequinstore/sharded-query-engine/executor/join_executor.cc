@@ -182,6 +182,173 @@ int SideScanScore(const planner::AbstractPlan* child,
   return score;
 }
 
+const storage::Row *ResolveRowForColumn(
+    const std::vector<catalog::TableEntry *> &entries,
+    const std::vector<const JoinRowData *> &selected_rows,
+    const std::string &table_name,
+    const std::string &column_name,
+    bool &ambiguous,
+    int &resolved_col_idx) {
+  ambiguous = false;
+  resolved_col_idx = -1;
+
+  if (!table_name.empty()) {
+    for (size_t i = 0; i < entries.size(); ++i) {
+      if (entries[i]->GetName() == table_name) {
+        int idx = entries[i]->GetSchema()->GetColumnIndex(column_name);
+        if (idx >= 0) {
+          resolved_col_idx = idx;
+          return selected_rows[i] ? selected_rows[i]->row_ptr : nullptr;
+        }
+        return nullptr;
+      }
+    }
+    return nullptr;
+  }
+
+  const storage::Row *resolved = nullptr;
+  for (size_t i = 0; i < entries.size(); ++i) {
+    int idx = entries[i]->GetSchema()->GetColumnIndex(column_name);
+    if (idx >= 0) {
+      if (resolved != nullptr) {
+        ambiguous = true;
+        resolved_col_idx = -1;
+        return nullptr;
+      }
+      resolved = selected_rows[i] ? selected_rows[i]->row_ptr : nullptr;
+      resolved_col_idx = idx;
+    }
+  }
+  return resolved;
+}
+
+bool EvaluateNWayPredicate(
+    const planner::PredicateExpression *pred,
+    const std::vector<catalog::TableEntry *> &entries,
+    const std::vector<const JoinRowData *> &selected_rows) {
+  if (!pred) return true;
+
+  using ET = planner::PredicateExprType;
+  switch (pred->GetType()) {
+    case ET::LOGICAL_AND: {
+      const auto *b = static_cast<const planner::BinaryLogicalExpression *>(pred);
+      return EvaluateNWayPredicate(b->GetLeft(), entries, selected_rows) &&
+             EvaluateNWayPredicate(b->GetRight(), entries, selected_rows);
+    }
+    case ET::LOGICAL_OR: {
+      const auto *b = static_cast<const planner::BinaryLogicalExpression *>(pred);
+      return EvaluateNWayPredicate(b->GetLeft(), entries, selected_rows) ||
+             EvaluateNWayPredicate(b->GetRight(), entries, selected_rows);
+    }
+    case ET::LOGICAL_NOT: {
+      const auto *u = static_cast<const planner::UnaryLogicalExpression *>(pred);
+      return !EvaluateNWayPredicate(u->GetChild(), entries, selected_rows);
+    }
+    case ET::COMPARE_IN: {
+      const auto *in = static_cast<const planner::InExpression *>(pred);
+      bool ambiguous = false;
+      int col_idx = -1;
+      const storage::Row *row = ResolveRowForColumn(entries, selected_rows, "",
+          in->GetColumnName(), ambiguous, col_idx);
+      if (ambiguous || row == nullptr) return false;
+      if (col_idx < 0) return false;
+
+      const type::Value &v = row->GetValue(static_cast<uint32_t>(col_idx));
+      for (const auto &cand : in->GetValues()) {
+        if (v.CompareEquals(cand) == CmpBool::CmpTrue) return true;
+      }
+      return false;
+    }
+    case ET::COMPARE_BETWEEN: {
+      const auto *bt = static_cast<const planner::BetweenExpression *>(pred);
+      bool ambiguous = false;
+      int col_idx = -1;
+      const storage::Row *row = ResolveRowForColumn(entries, selected_rows, "",
+          bt->GetColumnName(), ambiguous, col_idx);
+      if (ambiguous || row == nullptr) return false;
+      if (col_idx < 0) return false;
+
+      const type::Value &v = row->GetValue(static_cast<uint32_t>(col_idx));
+            return v.CompareGreaterThanEquals(bt->GetLower()) == CmpBool::CmpTrue &&
+              v.CompareLessThanEquals(bt->GetUpper()) == CmpBool::CmpTrue;
+    }
+    case ET::COMPARE_EQUAL:
+    case ET::COMPARE_NOT_EQUAL:
+    case ET::COMPARE_LESS_THAN:
+    case ET::COMPARE_LESS_THAN_OR_EQUAL:
+    case ET::COMPARE_GREATER_THAN:
+    case ET::COMPARE_GREATER_THAN_OR_EQUAL:
+    case ET::COMPARE_IS_NULL:
+    case ET::COMPARE_IS_NOT_NULL: {
+      if (const auto *cc = dynamic_cast<const planner::ColumnComparisonExpression *>(pred)) {
+        bool amb_left = false;
+        bool amb_right = false;
+        int left_idx = -1;
+        int right_idx = -1;
+        const storage::Row *left_row = ResolveRowForColumn(entries, selected_rows,
+            cc->GetLeftTable(), cc->GetLeftColumn(), amb_left, left_idx);
+        const storage::Row *right_row = ResolveRowForColumn(entries, selected_rows,
+            cc->GetRightTable(), cc->GetRightColumn(), amb_right, right_idx);
+        if (amb_left || amb_right || left_row == nullptr || right_row == nullptr) return false;
+        if (left_idx < 0 || right_idx < 0) return false;
+
+        const type::Value &lv = left_row->GetValue(static_cast<uint32_t>(left_idx));
+        const type::Value &rv = right_row->GetValue(static_cast<uint32_t>(right_idx));
+        switch (pred->GetType()) {
+          case ET::COMPARE_EQUAL:
+            return lv.CompareEquals(rv) == CmpBool::CmpTrue;
+          case ET::COMPARE_NOT_EQUAL:
+            return lv.CompareNotEquals(rv) == CmpBool::CmpTrue;
+          case ET::COMPARE_LESS_THAN:
+            return lv.CompareLessThan(rv) == CmpBool::CmpTrue;
+          case ET::COMPARE_LESS_THAN_OR_EQUAL:
+            return lv.CompareLessThanEquals(rv) == CmpBool::CmpTrue;
+          case ET::COMPARE_GREATER_THAN:
+            return lv.CompareGreaterThan(rv) == CmpBool::CmpTrue;
+          case ET::COMPARE_GREATER_THAN_OR_EQUAL:
+            return lv.CompareGreaterThanEquals(rv) == CmpBool::CmpTrue;
+          default:
+            return false;
+        }
+      }
+
+      const auto *c = dynamic_cast<const planner::ComparisonExpression *>(pred);
+      if (!c) return false;
+
+      bool ambiguous = false;
+      int col_idx = -1;
+      const storage::Row *row = ResolveRowForColumn(entries, selected_rows,
+          c->GetTableName(), c->GetColumnName(), ambiguous, col_idx);
+      if (ambiguous || row == nullptr) return false;
+      if (col_idx < 0) return false;
+
+      const type::Value &v = row->GetValue(static_cast<uint32_t>(col_idx));
+      switch (pred->GetType()) {
+        case ET::COMPARE_EQUAL:
+          return v.CompareEquals(c->GetValue()) == CmpBool::CmpTrue;
+        case ET::COMPARE_NOT_EQUAL:
+          return v.CompareNotEquals(c->GetValue()) == CmpBool::CmpTrue;
+        case ET::COMPARE_LESS_THAN:
+          return v.CompareLessThan(c->GetValue()) == CmpBool::CmpTrue;
+        case ET::COMPARE_LESS_THAN_OR_EQUAL:
+          return v.CompareLessThanEquals(c->GetValue()) == CmpBool::CmpTrue;
+        case ET::COMPARE_GREATER_THAN:
+          return v.CompareGreaterThan(c->GetValue()) == CmpBool::CmpTrue;
+        case ET::COMPARE_GREATER_THAN_OR_EQUAL:
+          return v.CompareGreaterThanEquals(c->GetValue()) == CmpBool::CmpTrue;
+        case ET::COMPARE_IS_NULL:
+          return v.IsNull();
+        case ET::COMPARE_IS_NOT_NULL:
+          return !v.IsNull();
+        default:
+          return false;
+      }
+    }
+    default:
+      return false;
+  }
+}
+
 bool ProbeInnerByOuterRows(
   const QueryContext& context,
     const std::vector<JoinRowData>& outer_rows,
@@ -367,12 +534,201 @@ ExecutionResult JoinExecutor::Execute(const QueryContext& context) {
     return ExecutionResult::Error(Status::ExecutionError("Invalid plan or catalog"));
   }
 
+  if (!plan_->GetChildren().empty()) {
+    if (plan_->GetJoinType() != planner::JoinType::INNER) {
+      return ExecutionResult::Error(Status::ExecutionError(
+          "3+ table join currently supports INNER JOIN only"));
+    }
+
+    std::vector<catalog::TableEntry *> entries;
+    std::vector<std::vector<JoinRowData>> all_rows;
+    entries.reserve(2 + plan_->GetChildren().size());
+    all_rows.reserve(2 + plan_->GetChildren().size());
+
+    auto *entry1 = catalog_->GetTable(plan_->GetTable1());
+    auto *entry2 = catalog_->GetTable(plan_->GetTable2());
+    if (!entry1) return ExecutionResult::Error(Status::TableNotFound(plan_->GetTable1()));
+    if (!entry2) return ExecutionResult::Error(Status::TableNotFound(plan_->GetTable2()));
+    entries.push_back(entry1);
+    entries.push_back(entry2);
+    all_rows.emplace_back();
+    all_rows.emplace_back();
+
+    bool include_purged = context.IsUndoDelete();
+    const auto &version_id = context.GetVersionId();
+
+    auto run_scan_for_side = [&](const planner::AbstractPlan *child_plan,
+                                 catalog::TableEntry *entry,
+                                 const planner::PredicateExpression *fallback_filter,
+                                 std::vector<JoinRowData> &out) {
+      if (child_plan != nullptr) {
+        auto child_exec = CreateChildExecutor(child_plan);
+        if (!child_exec) {
+          return false;
+        }
+        auto result = child_exec->Execute(context);
+        if (!result.IsSuccess()) {
+          return false;
+        }
+        ScanResultMaterializer::Materialize(result, entry, out);
+      } else {
+        ScanResultMaterializer::MaterializeFromTable(entry->GetTable(),
+            entry->GetSchema(), version_id, include_purged, fallback_filter, out);
+      }
+      return true;
+    };
+
+    if (!run_scan_for_side(plan_->GetLeftChildPlan(), entry1,
+            plan_->GetLeftFilterPredicate(), all_rows[0])) {
+      return ExecutionResult::Error(Status::ExecutionError("Failed to execute left side of join"));
+    }
+    if (!run_scan_for_side(plan_->GetRightChildPlan(), entry2,
+            plan_->GetRightFilterPredicate(), all_rows[1])) {
+      return ExecutionResult::Error(Status::ExecutionError("Failed to execute right side of join"));
+    }
+
+    for (const auto &child : plan_->GetChildren()) {
+      if (!child) {
+        return ExecutionResult::Error(Status::ExecutionError("Invalid child plan in multi-table join"));
+      }
+
+      std::string table_name;
+      if (child->GetType() == planner::PlanType::SeqScan) {
+        table_name = static_cast<const planner::SeqScanPlan *>(child.get())->GetTableName();
+      } else if (child->GetType() == planner::PlanType::IndexScan) {
+        table_name = static_cast<const planner::IndexScanPlan *>(child.get())->GetTableName();
+      } else {
+        return ExecutionResult::Error(Status::ExecutionError(
+            "3+ table join children must be scan plans"));
+      }
+
+      auto *entry = catalog_->GetTable(table_name);
+      if (!entry) return ExecutionResult::Error(Status::TableNotFound(table_name));
+
+      entries.push_back(entry);
+      all_rows.emplace_back();
+
+      auto child_exec = CreateChildExecutor(child.get());
+      if (!child_exec) {
+        return ExecutionResult::Error(Status::ExecutionError("Failed to create child executor"));
+      }
+      auto child_result = child_exec->Execute(context);
+      if (!child_result.IsSuccess()) {
+        return child_result;
+      }
+      ScanResultMaterializer::Materialize(child_result, entry, all_rows.back());
+    }
+
+    for (const auto &rows : all_rows) {
+      if (rows.empty()) {
+        std::vector<std::string> column_names;
+        std::vector<std::string> unqual_column_names;
+        for (auto *entry : entries) {
+          const auto &cols = entry->GetSchema()->GetColumns();
+          for (const auto &col : cols) {
+            column_names.push_back(entry->GetName() + "." + col.name);
+            unqual_column_names.push_back(col.name);
+          }
+        }
+        return ExecutionResult::SelectSuccessFromJoin({}, nullptr,
+            std::move(column_names), std::move(unqual_column_names), version_id,
+            context.IsUndoDelete());
+      }
+    }
+
+    auto join_metadata = std::make_shared<JoinMetadata>();
+    join_metadata->include_purged = include_purged;
+    for (auto *entry : entries) {
+      join_metadata->AddTable(entry->GetTable(), entry->GetSchema(), entry->GetName());
+    }
+
+    std::vector<JoinTuple> join_tuples;
+    std::vector<const JoinRowData *> selected(entries.size(), nullptr);
+
+    std::function<void(size_t)> dfs = [&](size_t depth) {
+      if (depth == entries.size()) {
+        if (EvaluateNWayPredicate(plan_->GetPredicate(), entries, selected)) {
+          std::vector<std::string> keys;
+          keys.reserve(selected.size());
+          for (const auto *r : selected) {
+            keys.push_back(r ? r->primary_key : std::string());
+          }
+          join_tuples.emplace_back(std::move(keys));
+        }
+        return;
+      }
+
+      for (const auto &row : all_rows[depth]) {
+        selected[depth] = &row;
+        dfs(depth + 1);
+      }
+    };
+    dfs(0);
+
+    std::vector<std::string> column_names;
+    std::vector<std::string> unqual_column_names;
+    for (auto *entry : entries) {
+      const auto &cols = entry->GetSchema()->GetColumns();
+      for (const auto &col : cols) {
+        column_names.push_back(entry->GetName() + "." + col.name);
+        unqual_column_names.push_back(col.name);
+      }
+    }
+
+    auto result = ExecutionResult::SelectSuccessFromJoin(
+        std::move(join_tuples),
+        std::move(join_metadata),
+        std::move(column_names),
+        std::move(unqual_column_names),
+        version_id,
+        context.IsUndoDelete());
+
+    if (context.CollectSnapshotSources()) {
+      std::unordered_set<std::string> seen;
+      for (const auto &tuple : result.join_tuples) {
+        for (size_t i = 0; i < tuple.primary_keys.size() && i < entries.size(); ++i) {
+          if (tuple.primary_keys[i].empty()) continue;
+          std::string k = std::to_string(i) + ":" + tuple.primary_keys[i];
+          if (seen.insert(k).second) {
+            result.snapshot_source_rows.push_back({entries[i]->GetTable(), tuple.primary_keys[i]});
+          }
+        }
+      }
+    }
+
+    return result;
+  }
+
   const std::string& table_name_1 = plan_->GetTable1();
   const std::string& table_name_2 = plan_->GetTable2();
 
   auto* table_entry_1 = catalog_->GetTable(table_name_1);
-  if (!table_entry_1) return ExecutionResult::Error(Status::TableNotFound(table_name_1));
   auto* table_entry_2 = catalog_->GetTable(table_name_2);
+  auto get_child_table_name = [](const planner::AbstractPlan *p) -> std::string {
+    if (!p) return "";
+    if (p->GetType() == planner::PlanType::SeqScan) {
+      return static_cast<const planner::SeqScanPlan *>(p)->GetTableName();
+    }
+    if (p->GetType() == planner::PlanType::IndexScan) {
+      return static_cast<const planner::IndexScanPlan *>(p)->GetTableName();
+    }
+    return "";
+  };
+
+  if (!table_entry_1 && plan_->HasLeftChildPlan()) {
+    std::string physical_left = get_child_table_name(plan_->GetLeftChildPlan());
+    if (!physical_left.empty()) {
+      table_entry_1 = catalog_->GetTable(physical_left);
+    }
+  }
+  if (!table_entry_2 && plan_->HasRightChildPlan()) {
+    std::string physical_right = get_child_table_name(plan_->GetRightChildPlan());
+    if (!physical_right.empty()) {
+      table_entry_2 = catalog_->GetTable(physical_right);
+    }
+  }
+
+  if (!table_entry_1) return ExecutionResult::Error(Status::TableNotFound(table_name_1));
   if (!table_entry_2) return ExecutionResult::Error(Status::TableNotFound(table_name_2));
 
   const auto* schema_1 = table_entry_1->GetSchema();

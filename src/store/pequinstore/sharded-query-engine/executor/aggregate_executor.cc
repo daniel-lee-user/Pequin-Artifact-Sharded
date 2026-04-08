@@ -57,11 +57,14 @@ struct AggregateState {
     
     // Handle numeric aggregates
     if(func_name[0] == 'S') { // SUM
-      if (val.GetTypeId() == type::TypeId::INTEGER || 
-          val.GetTypeId() == type::TypeId::BIGINT ||
-          val.GetTypeId() == type::TypeId::SMALLINT ||
-          val.GetTypeId() == type::TypeId::TINYINT) {
-        sum += val.GetAs<int64_t>();
+      if (val.GetTypeId() == type::TypeId::INTEGER) {
+        sum += static_cast<double>(val.GetAs<int32_t>());
+      } else if (val.GetTypeId() == type::TypeId::BIGINT) {
+        sum += static_cast<double>(val.GetAs<int64_t>());
+      } else if (val.GetTypeId() == type::TypeId::SMALLINT) {
+        sum += static_cast<double>(val.GetAs<int16_t>());
+      } else if (val.GetTypeId() == type::TypeId::TINYINT) {
+        sum += static_cast<double>(val.GetAs<int8_t>());
       } else if (val.GetTypeId() == type::TypeId::DECIMAL) {
         sum += val.GetAs<double>();
       }

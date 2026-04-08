@@ -10,7 +10,7 @@ namespace seats_sql {
 
 class SQLFindFlights: public SEATSSQLTransaction {
     public: 
-        SQLFindFlights(uint32_t timeout, std::mt19937 &gen, SeatsProfile &profile); 
+        SQLFindFlights(uint32_t timeout, std::mt19937 &gen, SeatsProfile &profile, bool useReflexiveQueries = true); 
         virtual ~SQLFindFlights();
         virtual transaction_status_t Execute(SyncClient &client);
     private:
