@@ -20,12 +20,12 @@
   ],
 
   "_analysis_name is just for convenience of naming in later analysis": 0,
-  "analysis_name": "pesto-sharded-db",
+  "analysis_name": "pesto-2s",
 
   "replication_protocol": ["pequin"],
   "client_protocol_mode": ["pequin"],
-  "num_shards": [1],
-  "num_groups": [1],
+  "num_shards": [2],
+  "num_groups": [2],
 
   "benchmark_type": "sql_bench",
 
@@ -33,7 +33,7 @@
   "benchmark_schema_file_path": "/users/dhl001/benchmark_data/sql-tpcc-tables-schema.json",
 
   "_NOTE: Set this to 15 if using 5 warehouses + no ASAN. 60 if ASAN true. 95 with 20 wh + ASAN": false,
-  "server_load_time": 47,
+  "server_load_time": 28,
 
   "_TPCC_SQL_ARGS_": 0,
   "_note: parititoner is unused currently": 0,
@@ -78,8 +78,8 @@
       "merkle_branch_factor": 2,
 
       "signature_type": 4,
-      "sig_batch": 1,
-      "sig_batch_timeout": 2,
+      "sig_batch": 4,
+      "sig_batch_timeout": 10,
       "key_path": "/usr/local/etc/indicus-keys/donna",
       "shared_mem_batch": false,
       "shared_mem_verify": false,
@@ -124,7 +124,7 @@
       "query_result_honest": true,
       "sync_messages": "query-quorum",
 
-      "retry_limit": 2,
+      "retry_limit": 3,
       "snapshot_prepared_k": 1,
       "query_eager_exec": true,
       "query_point_eager_exec": false,
@@ -155,9 +155,9 @@
   "_client total is the upper bound on total client processes": 0,
   "_actual client count = threads_per_client * min(client_total, num_servers * client_nodes_per_server * processes_per_node)": 0,
 
-  "client_total": [[1, 4]],
-  "client_processes_per_client_node": [[8, 8]],
-  "client_threads_per_process": [[1, 1]],
+  "client_total": [[30, 40, 45, 50, 55, 60]],
+  "client_processes_per_client_node": [[8, 8, 8, 8, 8, 8]],
+  "client_threads_per_process": [[1, 1, 1, 1, 1, 1]],
 
   "client_nodes_per_server": 1,
   "_NOTE: Pin again since now we don't use Peloton threads": 0,
@@ -193,7 +193,7 @@
     }
   ],
 
-  "server_names": [
+  "__server_names": [
     [
       "us-east-1-0",
       "us-east-1-1",
@@ -204,14 +204,14 @@
     ]
   ],
 
-  "server_regions": [
+  "__server_regions": [
     {
       "us-east-1": ["us-east-1-0", "us-east-1-1", "us-east-1-2"],
       "eu-west-1": ["eu-west-1-0", "eu-west-1-1", "eu-west-1-2"]
     }
   ],
 
-  "__server_names": [
+  "server_names": [
     [
       "us-east-1-0",
       "us-east-1-1",
@@ -228,7 +228,7 @@
     ]
   ],
 
-  "__server_regions": [
+  "server_regions": [
     {
       "us-east-1": ["us-east-1-0", "us-east-1-1", "us-east-1-2"],
       "eu-west-1": ["eu-west-1-0", "eu-west-1-1", "eu-west-1-2"],
