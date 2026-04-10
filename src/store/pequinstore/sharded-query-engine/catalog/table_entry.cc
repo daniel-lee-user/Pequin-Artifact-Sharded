@@ -93,9 +93,11 @@ storage::Row* TableEntry::InsertRow(std::vector<type::Value>&& values, const Ver
                                     const std::string& txn_digest, bool force_materialized,
                                     std::shared_ptr<const pequinstore::proto::CommittedProof> commit_proof) {
   // First, update all secondary indexes with the values (before moving them)
-  // IMPORTANT: Skip index updates for purged rows - they should be invisible to indexes
+  // IMPORTANT: Skip index updates for purged rows and delete tombstones.
+  // Tombstone visibility is enforced by table-version reads; inserting extra
+  // index entries for deleted rows only creates false positives.
   std::string primary_key = storage::SerializeKey(values, schema_.get(), primary_key_cols_);
-  if (!indexes_.empty() && !is_purge) {
+  if (!indexes_.empty() && !is_purge && !is_deleted) {
     // OPTIMIZATION: Serialize key directly from values vector (no temporary Row needed!)
     // This eliminates a full row copy when indexes exist
     

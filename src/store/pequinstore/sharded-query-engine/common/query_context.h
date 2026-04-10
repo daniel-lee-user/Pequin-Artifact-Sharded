@@ -133,6 +133,14 @@ class QueryContext {
     return true;
   }
 
+  const std::string& getQueryStr() const {
+    return query_debug_str;
+  }
+
+  void setQueryStr(const std::string &str) {
+    query_debug_str = str;
+  }
+
  private:
   static std::string MakeSnapshotEvidenceKey(const void* table_ptr,
                                              const std::string& primary_key) {
@@ -159,6 +167,7 @@ class QueryContext {
   bool snapshot_read_ = false;                                   // True when reading on a materialized snapshot
   bool collect_snapshot_sources_ = false;                        // True when deferred snapshot collection is enabled
   mutable std::unordered_map<std::string, std::vector<SnapshotEvidenceEntry>> snapshot_evidence_;
+  std::string query_debug_str;
 };
 
 }  // namespace sharddb

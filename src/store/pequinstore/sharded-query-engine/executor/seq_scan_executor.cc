@@ -114,21 +114,27 @@ ExecutionResult SeqScanExecutor::Execute(const QueryContext& context) {
 
   std::vector<std::shared_ptr<const storage::Row>> matching_rows;
   auto* read_set_mgr = context.GetMutableQueryReadSetMgr();
+  const bool perform_find_snapshot = context.HasSnapshotMgr();
+  const bool perform_read_on_snapshot = context.IsSnapshotRead();
+  assert(!(perform_find_snapshot && perform_read_on_snapshot));
 
   // =======================================================================
-  // Mode 1: FindSnapshot — walk version chains, record txn digests
+  // Mode 1: Eager + FindSnapshot (SnapshotMgr set, SnapshotRead false)
+  // Matches Peloton eagerPlusSnapshot: read-path visibility plus snapshot
+  // discovery in the same version-chain walk.
   // =======================================================================
-  if (context.HasSnapshotMgr()) {
+  if (perform_find_snapshot && !perform_read_on_snapshot) {
     const auto* read_prepared_pred = context.GetReadPreparedPred();
     size_t snapshot_prepared_k = context.GetSnapshotPreparedK();
+
+    bool found_committed = false;
+    size_t num_prepared_iters = 0;
 
     table->ForEachKeyVersions(version_id, [&](const std::string& key, std::shared_ptr<const storage::Row> row, bool is_first) -> bool {
       if (row->IsForceMaterialized()) return false;
       const Timestamp& row_time = row->GetVersionTimestamp();
 
       // Per-key state (reset on first version of each key)
-      thread_local bool found_committed;
-      thread_local size_t num_prepared_iters;
       if (is_first) {
         found_committed = false;
         num_prepared_iters = 0;
@@ -138,6 +144,11 @@ ExecutionResult SeqScanExecutor::Execute(const QueryContext& context) {
         found_committed = true;
         if (context.CollectSnapshotSources() && context.HasSnapshotMgr()) {
           context.AddSnapshotEvidence(table, key, row->GetTxnDigest(), row_time, true);
+        }
+        // Explicit tombstone suppression: if the first visible committed
+        // version is a delete marker, stop and return no row for this key.
+        if (row->IsDeleted()) {
+          return true;
         }
         // Row visibility: first committed version is visible
         AddMatchingRow(row, schema, table_name, pk_columns, read_set_mgr, matching_rows);
@@ -158,6 +169,11 @@ ExecutionResult SeqScanExecutor::Execute(const QueryContext& context) {
         }
 
         if (num_prepared_iters == 1) {
+          // Explicit tombstone suppression: if the first visible prepared
+          // version is a delete marker, stop and return no row for this key.
+          if (row->IsDeleted()) {
+            return true;
+          }
           AddMatchingRow(row, schema, table_name, pk_columns, read_set_mgr, matching_rows);
         }
       }
@@ -185,7 +201,7 @@ ExecutionResult SeqScanExecutor::Execute(const QueryContext& context) {
   // Mode 2: MaterializedSnapshot — committed always visible, prepared only
   //         if txn_digest is in snapshot set
   // =======================================================================
-  if (context.IsSnapshotRead()) {
+  if (perform_read_on_snapshot) {
     const auto* snapshot_set = context.GetSnapshotSet();
 
     table->ForEachKeyVersions(version_id, [&](const std::string& /*key*/, std::shared_ptr<const storage::Row> row, bool /*is_first*/) -> bool {
@@ -195,6 +211,11 @@ ExecutionResult SeqScanExecutor::Execute(const QueryContext& context) {
             snapshot_set->find(txn_digest) == snapshot_set->end()) {
           return false;  // not visible, continue to next version
         }
+      }
+      // Explicit tombstone suppression: if the first visible version is a
+      // delete marker, stop and return no row for this key.
+      if (row->IsDeleted()) {
+        return true;
       }
       AddMatchingRow(row, schema, table_name, pk_columns, read_set_mgr, matching_rows);
       return true;  // done — first visible version

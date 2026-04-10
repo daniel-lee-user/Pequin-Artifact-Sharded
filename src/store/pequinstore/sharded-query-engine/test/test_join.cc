@@ -357,7 +357,7 @@ int main() {
     PrintTestHeader("Test 23: JOIN with IN predicate");
     {
         OutputCapture capture;
-        pipeline.ExecuteQuery("SELECT users.name, orders.amount FROM users JOIN orders ON users.id = orders.user_id WHERE orders.status IN ('completed', 'pending');", 39, 0);
+        pipeline.ExecuteQuery("SELECT users.name, orders.amount, orders.status FROM users JOIN orders ON users.id = orders.user_id WHERE orders.status IN ('completed', 'pending');", 39, 0);
         std::string output = capture.GetOutput();
         AssertContains(output, "4 row", "Should return completed and pending orders");
         AssertContains(output, "completed", "Should include completed status");

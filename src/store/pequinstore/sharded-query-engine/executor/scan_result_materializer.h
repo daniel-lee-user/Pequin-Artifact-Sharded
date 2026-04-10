@@ -50,7 +50,7 @@ class ScanResultMaterializer {
 
     out.reserve(out.size() + result.result_rows.size());
     for (const auto& rr : result.result_rows) {
-      if (!rr.row_ptr) continue;  // skip value-based rows (shouldn't happen from scans)
+      if (!rr.row_ptr) {Panic("row is not row_ptr"); continue;}  // skip value-based rows (shouldn't happen from scans)
       std::string pk = storage::SerializeKey(*rr.row_ptr, schema, pk_cols);
       out.push_back({std::move(pk), rr.row_ptr, rr.row_holder});
     }

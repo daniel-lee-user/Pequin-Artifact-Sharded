@@ -64,6 +64,7 @@ executor::ExecutionResult ExecutionPipeline::ExecuteQuery(const std::string& que
     context.SetQueryReadSetMgr(query_read_set_mgr);
     assert(write == nullptr);
   }
+  // context.setQueryStr(query);
   if(write) {
     context.SetWrite(write);
     assert(query_read_set_mgr == nullptr);
@@ -187,6 +188,7 @@ executor::ExecutionResult ExecutionPipeline::ExecuteEagerExecAndSnapshot(const s
   context.SetReadPreparedPred(read_prepared_pred);
   context.SetSnapshotPreparedK(snapshot_prepared_k);
   context.SetCollectSnapshotSources(true);
+  // context.setQueryStr(statement);
 
   for (size_t i = 0; i < result->getStatements().size(); ++i) {
     const hsql::SQLStatement* stmt = result->getStatement(i);

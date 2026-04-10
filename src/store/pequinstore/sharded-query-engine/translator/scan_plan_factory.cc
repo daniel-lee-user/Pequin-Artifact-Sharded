@@ -273,10 +273,13 @@ std::unique_ptr<planner::PredicateExpression> DeriveTransitivePredicateForTable(
 
     std::string norm_col = NormalizeColumnName(col.name);
 
-    if (rc.has_eq && existing_pred_ops[norm_col].count(planner::PredicateExprType::COMPARE_EQUAL) == 0) {
-      derived = AndAppend(std::move(derived),
-          std::make_unique<planner::ComparisonExpression>(
-              planner::PredicateExprType::COMPARE_EQUAL, col.name, rc.eq.Copy()));
+    if (rc.has_eq) {
+      if (existing_pred_ops[norm_col].count(planner::PredicateExprType::COMPARE_EQUAL) == 0) {
+        derived = AndAppend(std::move(derived),
+            std::make_unique<planner::ComparisonExpression>(
+                planner::PredicateExprType::COMPARE_EQUAL, col.name, rc.eq.Copy()));
+      }
+      // Equality fully determines bounds; avoid emitting redundant >= / <=.
       continue;
     }
 

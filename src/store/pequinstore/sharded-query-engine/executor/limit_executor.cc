@@ -65,6 +65,22 @@ ExecutionResult LimitExecutor::Execute(const QueryContext& context) {
   if (!child_result.IsSuccess()) {
     return child_result;  // Propagate error
   }
+
+  // For join results, materialize into result_rows first.
+  if (child_result.is_join_result && child_result.join_metadata) {
+    auto materialized = child_result.MaterializeJoinResult();
+    child_result.is_join_result = false;
+    child_result.join_tuples.clear();
+    child_result.join_metadata.reset();
+    child_result.schema = nullptr;
+    child_result.result_rows.clear();
+    child_result.result_rows.reserve(materialized.size());
+    for (auto& row_vals : materialized) {
+      child_result.result_rows.push_back(ResultRow::FromValues(std::move(row_vals)));
+    }
+    child_result.rows_affected = child_result.result_rows.size();
+  }
+
   if(child_result.result_rows.size() == 0) {
     // empty child result
     return std::move(child_result);

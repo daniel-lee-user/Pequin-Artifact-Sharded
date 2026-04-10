@@ -276,46 +276,43 @@ struct ExecutionResult {
     
     for (const auto& tuple : join_tuples) {
       std::vector<type::Value> row;
-      
-      // For each table in the join
+
+      std::vector<std::shared_ptr<const storage::Row>> tuple_rows(join_metadata->tables.size());
       for (size_t table_idx = 0; table_idx < join_metadata->tables.size(); ++table_idx) {
         if (table_idx >= tuple.primary_keys.size() || tuple.primary_keys[table_idx].empty()) {
-          // LEFT/RIGHT/FULL JOIN - this table has no match, add NULLs
-          const auto& schema = join_metadata->schemas[table_idx];
-          for (const auto& col : schema->GetColumns()) {
-            // Skip columns with INVALID type
-            if (col.type == type::TypeId::INVALID) {
-              row.push_back(type::Value(type::TypeId::INTEGER, 0)); // Use placeholder
-            } else {
-              row.push_back(type::ValueFactory::GetNullValueByType(col.type));
-            }
-          }
           continue;
         }
-        
-        // Get the row from this table using primary key
         storage::Table* table = join_metadata->tables[table_idx];
-        auto row_sp = table->LookupByKey(
+        tuple_rows[table_idx] = table->LookupByKey(
             tuple.primary_keys[table_idx], version_id, this->include_purged);
-        const storage::Row* row_ptr = row_sp.get();
-        
+      }
+
+      row.reserve(column_names.size());
+      for (size_t i = 0; i < column_names.size(); ++i) {
+        auto map_it = join_metadata->column_map.find(column_names[i]);
+        if (map_it == join_metadata->column_map.end() && i < unqual_column_names.size()) {
+          map_it = join_metadata->column_map.find(unqual_column_names[i]);
+        }
+
+        if (map_it == join_metadata->column_map.end()) {
+          row.push_back(type::ValueFactory::GetNullValueByType(type::TypeId::INTEGER));
+          continue;
+        }
+
+        const size_t table_idx = map_it->second.first;
+        const size_t col_idx = map_it->second.second;
+        const auto& schema = join_metadata->schemas[table_idx];
+        const auto& cols = schema->GetColumns();
+        type::TypeId col_type = type::TypeId::INTEGER;
+        if (col_idx < cols.size() && cols[col_idx].type != type::TypeId::INVALID) {
+          col_type = cols[col_idx].type;
+        }
+
+        const storage::Row* row_ptr = tuple_rows[table_idx].get();
         if (!row_ptr || row_ptr->IsDeleted()) {
-          // Row not found or deleted - add NULLs
-          const auto& schema = join_metadata->schemas[table_idx];
-          for (const auto& col : schema->GetColumns()) {
-            // Skip columns with INVALID type
-            if (col.type == type::TypeId::INVALID) {
-              row.push_back(type::Value(type::TypeId::INTEGER, 0)); // Use placeholder
-            } else {
-              row.push_back(type::ValueFactory::GetNullValueByType(col.type));
-            }
-          }
+          row.push_back(type::ValueFactory::GetNullValueByType(col_type));
         } else {
-          // Add all columns from this row
-          const auto& schema = join_metadata->schemas[table_idx];
-          for (size_t col_idx = 0; col_idx < schema->GetColumns().size(); ++col_idx) {
-            row.push_back(row_ptr->GetValue(col_idx).Copy());
-          }
+          row.push_back(row_ptr->GetValue(col_idx).Copy());
         }
       }
       

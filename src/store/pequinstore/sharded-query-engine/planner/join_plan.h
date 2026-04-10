@@ -80,6 +80,21 @@ class JoinPlan : public AbstractPlan {
   const PredicateExpression* GetLeftFilterPredicate() const { return left_filter_.get(); }
   const PredicateExpression* GetRightFilterPredicate() const { return right_filter_.get(); }
 
+  // --- Output projection for join result ---
+  // Empty means SELECT * (all joined columns in join order).
+  void SetOutputColumns(std::vector<std::string> output_columns,
+                        std::vector<std::string> output_unqual_columns = {}) {
+    output_columns_ = std::move(output_columns);
+    if (output_unqual_columns.empty()) {
+      output_unqual_columns_ = output_columns_;
+    } else {
+      output_unqual_columns_ = std::move(output_unqual_columns);
+    }
+  }
+  const std::vector<std::string>& GetOutputColumns() const { return output_columns_; }
+  const std::vector<std::string>& GetOutputUnqualColumns() const { return output_unqual_columns_; }
+  bool IsSelectAllOutput() const { return output_columns_.empty(); }
+
  private:
   JoinType join_type_;
   std::string left_col_;
@@ -105,6 +120,10 @@ class JoinPlan : public AbstractPlan {
   // Legacy inline filter predicates (used when child plans are absent)
   std::unique_ptr<PredicateExpression> left_filter_;
   std::unique_ptr<PredicateExpression> right_filter_;
+
+  // Requested SELECT output columns for JOIN results.
+  std::vector<std::string> output_columns_;
+  std::vector<std::string> output_unqual_columns_;
 };
 
 }  // namespace planner

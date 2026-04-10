@@ -26,6 +26,17 @@ std::string NormalizeColumnName(std::string name) {
   return name;
 }
 
+std::string BytesToHex(const std::string& data) {
+  static const char* kHex = "0123456789abcdef";
+  std::string out;
+  out.reserve(data.size() * 2);
+  for (unsigned char b : data) {
+    out.push_back(kHex[(b >> 4) & 0x0F]);
+    out.push_back(kHex[b & 0x0F]);
+  }
+  return out;
+}
+
 }  // namespace
 
 // Helper structure to store extracted key bounds
@@ -352,8 +363,9 @@ ExecutionResult IndexScanExecutor::Execute(const QueryContext& context) {
   if (!index) {
     return ExecutionResult::Error(Status::ExecutionError("Index '" + index_name + "' not found"));
   }
-  Debug("Running index scan plan on index %s", index_name.c_str());
-
+  if(!context.getQueryStr().empty()) {
+    Debug("Running index scan plan on index %s for query %s", index_name.c_str(), context.getQueryStr().c_str());
+  }
   // Get the version from context
   const VersionId& version_id = context.GetVersionId();
 
@@ -408,12 +420,17 @@ ExecutionResult IndexScanExecutor::Execute(const QueryContext& context) {
       }
 
       std::string key = storage::SerializeKey(key_values, schema, pk_columns);
-      Debug("PointRead direct hash lookup, key=%s", key.c_str());
+            std::string key_hex = BytesToHex(key);
+            Debug("PointRead direct hash lookup, key_hex=%s key_len=%zu",
+              key_hex.c_str(), key.size());
 
       std::vector<std::shared_ptr<const storage::Row>> point_read_rows;
       point_read_rows.reserve(2);
       table->PointReadByKey(key, version_id, point_read_rows);
       assert(point_read_rows.size() <= 2);
+      if(point_read_rows.size() == 0) {
+        Debug("No read result found for key %s", key_hex.c_str());
+      }
       return ExecutionResult::SelectSuccessFromRows(
           std::move(point_read_rows), std::move(column_names), schema);
     }
@@ -468,7 +485,7 @@ ExecutionResult IndexScanExecutor::Execute(const QueryContext& context) {
     }
     index_entries = index->RangeScan(lower_bound, upper_bound, version_id);
   }
-  Debug("Index returned %zu raw entries", index_entries.size());
+  Debug("Index returned %zu raw entries for query %s", index_entries.size(), context.getQueryStr().c_str());
 
   // Deduplicate index entries by primary key and collect the keys
   std::vector<std::string> primary_keys;
@@ -543,10 +560,15 @@ void IndexScanExecutor::CollectRows(
     std::vector<std::shared_ptr<const storage::Row>>& out_rows) {
 
   auto* query_read_set_mgr = context.GetMutableQueryReadSetMgr();
+  const bool perform_find_snapshot = context.HasSnapshotMgr();
+  const bool perform_read_on_snapshot = context.IsSnapshotRead();
+  assert(!(perform_find_snapshot && perform_read_on_snapshot));
   Debug("CollectRows: %zu keys, predicate=%s", primary_keys.size(),
           predicate ? predicate->ToString().c_str() : "(none)");
-  // ---- Mode 1: FindSnapshot ----
-  if (context.HasSnapshotMgr()) {
+  // ---- Mode 1: Eager + FindSnapshot (SnapshotMgr set, SnapshotRead false) ----
+  // Matches Peloton eagerPlusSnapshot: read-path visibility plus snapshot
+  // discovery in the same version-chain walk.
+  if (perform_find_snapshot && !perform_read_on_snapshot) {
     const auto* read_prepared_pred = context.GetReadPreparedPred();
     size_t snapshot_prepared_k = context.GetSnapshotPreparedK();
     size_t selected_before = out_rows.size();
@@ -565,6 +587,15 @@ void IndexScanExecutor::CollectRows(
           found_committed = true;
           if (context.CollectSnapshotSources() && context.HasSnapshotMgr()) {
             context.AddSnapshotEvidence(table, key, row->GetTxnDigest(), row_time, true);
+          }
+          // Explicit tombstone suppression: if the first visible committed
+          // version is a delete marker, stop and return no row for this key.
+          if (row->IsDeleted()) {
+            Debug("IndexScan tombstone suppression (find-snapshot committed): table=%s key=%s ts=[%lu:%lu] txn=%s",
+                    table_name.c_str(), key.c_str(),
+                    row_time.getTimestamp(), row_time.getID(),
+                    BytesToHex(row->GetTxnDigest()).c_str());
+            return true;
           }
           bool matches = !predicate ||
                          PredicateEvaluator::Evaluate(row.get(), schema, predicate);
@@ -592,6 +623,15 @@ void IndexScanExecutor::CollectRows(
           num_prepared_iters++;
 
           if (num_prepared_iters == 1) {
+            // Explicit tombstone suppression: if the first visible prepared
+            // version is a delete marker, stop and return no row for this key.
+            if (row->IsDeleted()) {
+              Debug("IndexScan tombstone suppression (find-snapshot prepared): table=%s key=%s ts=[%lu:%lu] txn=%s",
+                      table_name.c_str(), key.c_str(),
+                      row_time.getTimestamp(), row_time.getID(),
+                      BytesToHex(row->GetTxnDigest()).c_str());
+              return true;
+            }
             bool matches = !predicate ||
                            PredicateEvaluator::Evaluate(row.get(), schema, predicate);
             if (matches) {
@@ -615,7 +655,7 @@ void IndexScanExecutor::CollectRows(
   }
 
   // ---- Mode 2: MaterializedSnapshot ----
-  if (context.IsSnapshotRead()) {
+  if (perform_read_on_snapshot) {
     const auto* snapshot_set = context.GetSnapshotSet();
     size_t selected_before = out_rows.size();
 
@@ -628,6 +668,18 @@ void IndexScanExecutor::CollectRows(
               snapshot_set->find(txn_digest) == snapshot_set->end()) {
             return false;  // not visible, continue
           }
+        }
+
+        // Explicit tombstone suppression: if the first visible version is a
+        // delete marker, stop and return no row for this key.
+        if (row->IsDeleted()) {
+          const Timestamp& row_time = row->GetVersionTimestamp();
+          Debug("IndexScan tombstone suppression (materialized snapshot): table=%s key=%s ts=[%lu:%lu] committed=%d txn=%s",
+                  table_name.c_str(), key.c_str(),
+                  row_time.getTimestamp(), row_time.getID(),
+                  row->IsCommitted(),
+                  BytesToHex(row->GetTxnDigest()).c_str());
+          return true;
         }
 
         bool matches = !predicate ||

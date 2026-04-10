@@ -76,6 +76,52 @@ bool IsTrivialTrueCondition(const hsql::Expr *expr) {
   return false;
 }
 
+void BuildJoinOutputColumnsFromSelect(
+    const hsql::SelectStatement* stmt,
+    std::vector<std::string>& output_columns,
+    std::vector<std::string>& output_unqual_columns) {
+  output_columns.clear();
+  output_unqual_columns.clear();
+  if (!stmt || !stmt->selectList) {
+    return;
+  }
+
+  for (auto* expr : *stmt->selectList) {
+    if (!expr) continue;
+    if (expr->type == hsql::kExprStar) {
+      output_columns.clear();
+      output_unqual_columns.clear();
+      return;
+    }
+
+    if (expr->type == hsql::kExprColumnRef && expr->name) {
+      std::string unqual = expr->name;
+      std::string qual = unqual;
+      if (expr->table && expr->table[0] != '\0') {
+        qual = std::string(expr->table) + "." + unqual;
+      }
+      output_columns.push_back(std::move(qual));
+      output_unqual_columns.push_back(std::move(unqual));
+      continue;
+    }
+
+    // Aggregate wrappers consume the join output; provide function arg columns
+    // when present so child rows still carry needed values.
+    if (expr->type == hsql::kExprFunctionRef && expr->exprList && !expr->exprList->empty()) {
+      auto* arg_expr = expr->exprList->at(0);
+      if (arg_expr && arg_expr->type == hsql::kExprColumnRef && arg_expr->name) {
+        std::string unqual = arg_expr->name;
+        std::string qual = unqual;
+        if (arg_expr->table && arg_expr->table[0] != '\0') {
+          qual = std::string(arg_expr->table) + "." + unqual;
+        }
+        output_columns.push_back(std::move(qual));
+        output_unqual_columns.push_back(std::move(unqual));
+      }
+    }
+  }
+}
+
 }  // namespace
 
 std::unique_ptr<planner::AbstractPlan> StatementTranslator::TranslateSelect(const hsql::SelectStatement* stmt) {
@@ -87,6 +133,11 @@ std::unique_ptr<planner::AbstractPlan> StatementTranslator::TranslateSelect(cons
     Warning("Error: SELECT statement must have a FROM clause");
     return nullptr;
   }
+
+  std::vector<std::string> join_output_columns;
+  std::vector<std::string> join_output_unqual_columns;
+  BuildJoinOutputColumnsFromSelect(stmt, join_output_columns,
+                                   join_output_unqual_columns);
 
   // Check if this is an explicit JOIN query.
   if (stmt->fromTable->join) {
@@ -157,6 +208,7 @@ std::unique_ptr<planner::AbstractPlan> StatementTranslator::TranslateSelect(cons
 
       if (left_scan_plan) join_plan->SetLeftChildPlan(std::move(left_scan_plan));
       if (right_scan_plan) join_plan->SetRightChildPlan(std::move(right_scan_plan));
+      join_plan->SetOutputColumns(join_output_columns, join_output_unqual_columns);
 
       auto grouped_plan = WrapWithGroupByIfNeeded(std::move(join_plan), stmt);
       auto ordered_plan = WrapWithOrderByIfNeeded(std::move(grouped_plan), stmt);
@@ -390,6 +442,7 @@ std::unique_ptr<planner::AbstractPlan> StatementTranslator::TranslateSelect(cons
 
     if (left_scan_plan) join_plan->SetLeftChildPlan(std::move(left_scan_plan));
     if (right_scan_plan) join_plan->SetRightChildPlan(std::move(right_scan_plan));
+    join_plan->SetOutputColumns(join_output_columns, join_output_unqual_columns);
     join_plan->SetLeftFilterPredicate(std::move(left_filter));
     join_plan->SetRightFilterPredicate(std::move(right_filter));
     join_plan->SetJoinKeys(std::move(join_keys));
@@ -409,8 +462,66 @@ std::unique_ptr<planner::AbstractPlan> StatementTranslator::TranslateSelect(cons
       return nullptr;
     }
     if (table_list->size() > 2) {
-      Warning("Error: Cross-product with more than 2 tables not yet supported");
-      return nullptr;
+      // N-way cross-product path:
+      // Build one scan child per table and evaluate the full WHERE predicate
+      // in the JoinExecutor's N-way predicate evaluator.
+      std::vector<std::string> table_names;
+      table_names.reserve(table_list->size());
+      for (size_t i = 0; i < table_list->size(); ++i) {
+        auto* ref = (*table_list)[i];
+        if (!ref || ref->type != hsql::kTableName || !ref->name) {
+          Warning("Error: Cross-product tables must be simple table references");
+          return nullptr;
+        }
+        table_names.emplace_back(ref->name);
+      }
+
+      std::unique_ptr<planner::PredicateExpression> where_predicate;
+      if (stmt->whereClause) {
+        where_predicate = BuildPredicateExpression(stmt->whereClause);
+        if (!where_predicate) {
+          Warning("Error: Failed to build WHERE predicate for cross-product");
+          return nullptr;
+        }
+      }
+
+      std::vector<std::unique_ptr<planner::AbstractPlan>> scan_plans;
+      scan_plans.reserve(table_names.size());
+      for (const auto& table_name : table_names) {
+        std::vector<std::string> projection_cols;  // empty => select all
+        if (catalog_) {
+          scan_plans.push_back(ScanPlanFactory::CreateScanPlan(
+              catalog_, table_name, nullptr,
+              projection_cols, {}, where_predicate.get(), left_probe_nlj_threshold_));
+        } else {
+          scan_plans.push_back(std::make_unique<planner::SeqScanPlan>(
+              table_name, nullptr, projection_cols,
+              std::vector<std::unique_ptr<planner::AbstractPlan>>{}));
+        }
+      }
+
+      std::vector<std::unique_ptr<planner::AbstractPlan>> extra_children;
+      extra_children.reserve(table_names.size() - 2);
+      for (size_t i = 2; i < scan_plans.size(); ++i) {
+        extra_children.push_back(std::move(scan_plans[i]));
+      }
+
+      auto join_plan = std::make_unique<planner::JoinPlan>(
+          planner::JoinType::INNER,
+          "", "",
+          table_names[0],
+          table_names[1],
+          where_predicate ? where_predicate->Clone() : nullptr,
+          std::move(extra_children),
+          nullptr);
+
+      if (scan_plans[0]) join_plan->SetLeftChildPlan(std::move(scan_plans[0]));
+      if (scan_plans[1]) join_plan->SetRightChildPlan(std::move(scan_plans[1]));
+      join_plan->SetOutputColumns(join_output_columns, join_output_unqual_columns);
+
+      auto grouped_plan = WrapWithGroupByIfNeeded(std::move(join_plan), stmt);
+      auto ordered_plan = WrapWithOrderByIfNeeded(std::move(grouped_plan), stmt);
+      return WrapWithLimitIfNeeded(std::move(ordered_plan), stmt);
     }
 
     // Extract the two table names
@@ -575,6 +686,7 @@ std::unique_ptr<planner::AbstractPlan> StatementTranslator::TranslateSelect(cons
     // Attach child scan plans (with predicates + column projections)
     if (left_scan_plan)  join_plan->SetLeftChildPlan(std::move(left_scan_plan));
     if (right_scan_plan) join_plan->SetRightChildPlan(std::move(right_scan_plan));
+    join_plan->SetOutputColumns(join_output_columns, join_output_unqual_columns);
 
     // Attach legacy inline filters as backup (used if child plans fail)
     join_plan->SetLeftFilterPredicate(std::move(left_filter));
@@ -691,6 +803,11 @@ std::unique_ptr<planner::AbstractPlan> StatementTranslator::PlanJoinIfNeeded(std
   
   std::string left_table = join->left->name ? join->left->name : "";
   std::string right_table = join->right->name ? join->right->name : "";
+
+  std::vector<std::string> join_output_columns;
+  std::vector<std::string> join_output_unqual_columns;
+  BuildJoinOutputColumnsFromSelect(stmt, join_output_columns,
+                                   join_output_unqual_columns);
   
   // Extract column names from the join condition if it's a ColumnComparisonExpression
   std::string left_col = "";
@@ -705,7 +822,8 @@ std::unique_ptr<planner::AbstractPlan> StatementTranslator::PlanJoinIfNeeded(std
   
   switch(join->type) {
     case hsql::kJoinInner:
-      return std::make_unique<planner::JoinPlan>(
+      {
+        auto join_plan = std::make_unique<planner::JoinPlan>(
           planner::JoinType::INNER, 
           left_col,
           right_col,
@@ -714,8 +832,12 @@ std::unique_ptr<planner::AbstractPlan> StatementTranslator::PlanJoinIfNeeded(std
           std::move(predicate_expr), 
           std::move(children),
           std::move(where_predicate));
+        join_plan->SetOutputColumns(join_output_columns, join_output_unqual_columns);
+        return join_plan;
+      }
     case hsql::kJoinFull:
-      return std::make_unique<planner::JoinPlan>(
+      {
+        auto join_plan = std::make_unique<planner::JoinPlan>(
           planner::JoinType::FULL, 
           left_col,
           right_col,
@@ -724,8 +846,12 @@ std::unique_ptr<planner::AbstractPlan> StatementTranslator::PlanJoinIfNeeded(std
           std::move(predicate_expr), 
           std::move(children),
           std::move(where_predicate));
+        join_plan->SetOutputColumns(join_output_columns, join_output_unqual_columns);
+        return join_plan;
+      }
     case hsql::kJoinLeft:
-      return std::make_unique<planner::JoinPlan>(
+      {
+        auto join_plan = std::make_unique<planner::JoinPlan>(
           planner::JoinType::LEFT, 
           left_col,
           right_col,
@@ -734,8 +860,12 @@ std::unique_ptr<planner::AbstractPlan> StatementTranslator::PlanJoinIfNeeded(std
           std::move(predicate_expr), 
           std::move(children),
           std::move(where_predicate));
+        join_plan->SetOutputColumns(join_output_columns, join_output_unqual_columns);
+        return join_plan;
+      }
     case hsql::kJoinRight:
-      return std::make_unique<planner::JoinPlan>(
+      {
+        auto join_plan = std::make_unique<planner::JoinPlan>(
           planner::JoinType::RIGHT, 
           left_col,
           right_col,
@@ -744,9 +874,13 @@ std::unique_ptr<planner::AbstractPlan> StatementTranslator::PlanJoinIfNeeded(std
           std::move(predicate_expr), 
           std::move(children),
           std::move(where_predicate));
+        join_plan->SetOutputColumns(join_output_columns, join_output_unqual_columns);
+        return join_plan;
+      }
     case hsql::kJoinCross:
       // Cross join - Cartesian product (no join condition needed)
-      return std::make_unique<planner::JoinPlan>(
+      {
+        auto join_plan = std::make_unique<planner::JoinPlan>(
           planner::JoinType::INNER,  // Treat as inner join with no condition
           "",
           "",
@@ -755,6 +889,9 @@ std::unique_ptr<planner::AbstractPlan> StatementTranslator::PlanJoinIfNeeded(std
           nullptr,  // No join condition for cross join
           std::move(children),
           std::move(where_predicate));
+        join_plan->SetOutputColumns(join_output_columns, join_output_unqual_columns);
+        return join_plan;
+      }
     case hsql::kJoinNatural:
       // Natural join - TODO: automatically match columns with same name
       Warning("NATURAL JOIN not yet implemented");

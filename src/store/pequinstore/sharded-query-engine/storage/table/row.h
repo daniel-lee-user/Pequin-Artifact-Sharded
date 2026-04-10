@@ -50,7 +50,7 @@ class Row {
   inline std::string RowStringValue() const {
     std::string rowString = "";
     for(int i = 0; i < num_cols_; i ++) {
-      rowString += "col" + std::to_string(i) + ": " + this->GetStringValue(i);
+      rowString += "col" + std::to_string(i) + ": " + this->GetStringValue(i) + " ";
     }
     return rowString;
   }

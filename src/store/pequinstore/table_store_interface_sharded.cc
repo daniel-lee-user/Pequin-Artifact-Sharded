@@ -423,6 +423,21 @@ std::string ShardedTableStore::TransformResult(
   // Build projection map for correct column access on row_ptr results
   auto proj_map = exec_result.BuildProjectionMap();
   const size_t num_projected_cols = exec_result.column_names.size();
+
+  // Join executor stores output as join tuples + metadata (zero-copy),
+  // not in result_rows. Materialize here for client serialization.
+  if (exec_result.IsJoinResult()) {
+    auto materialized_rows = exec_result.MaterializeJoinResult();
+    for (const auto& row_vals : materialized_rows) {
+      RowProto* row = proto.add_rows();
+      size_t cols_to_emit = std::min(num_projected_cols, row_vals.size());
+      for (size_t i = 0; i < cols_to_emit; ++i) {
+        FieldProto* field = row->add_fields();
+        field->set_data(row_vals[i].ToString());
+      }
+    }
+    return proto.SerializeAsString();
+  }
   
   // Single-pass: serialize rows into protobuf
   for (const auto& result_row : exec_result.result_rows) {
