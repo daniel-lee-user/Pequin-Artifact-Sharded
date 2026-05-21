@@ -1,6 +1,7 @@
 #pragma once
 #include <memory>
 #include <vector>
+#include <set>
 #include "../planner/abstract_plan.h"
 #include "../planner/seq_scan_plan.h"
 #include "../planner/predicate_expression.h"
@@ -9,6 +10,8 @@
 #include "../planner/type_translator.h"
 #include "../common/internal_types.h"
 #include "../type/value.h"
+
+class Partitioner;
 
 namespace sharddb {
 
@@ -22,8 +25,16 @@ namespace parser {
 class StatementTranslator {
  public:
     StatementTranslator(catalog::Catalog* catalog = nullptr,
-                                            uint64_t left_probe_nlj_threshold = 512)
-            : catalog_(catalog), left_probe_nlj_threshold_(left_probe_nlj_threshold) {}
+                                                uint64_t left_probe_nlj_threshold = 512,
+                                ::Partitioner* server_partitioner = nullptr,
+                                                uint64_t num_shards = 1,
+                                                uint64_t num_groups = 1,
+                                                uint64_t local_group = 0)
+                        : catalog_(catalog), left_probe_nlj_threshold_(left_probe_nlj_threshold),
+                            server_partitioner_(server_partitioner),
+                            num_shards_(num_shards == 0 ? 1 : num_shards),
+                            num_groups_(num_groups == 0 ? 1 : num_groups),
+                            local_group_(local_group) {}
 
   // Main entry point — converts parsed SQLStatement into an AbstractPlan
   // version_id: The version identifier for INSERT operations (default: {1, 0})
@@ -35,6 +46,10 @@ class StatementTranslator {
   VersionId current_version_id_{1, 0};  // Store the version ID for use in translation
   catalog::Catalog* catalog_;  // Catalog for index lookup
     uint64_t left_probe_nlj_threshold_ = 512;
+    ::Partitioner* server_partitioner_ = nullptr;
+    uint64_t num_shards_ = 1;
+    uint64_t num_groups_ = 1;
+    uint64_t local_group_ = 0;
 
   // SELECT statement translation
   std::unique_ptr<planner::AbstractPlan> TranslateSelect(const hsql::SelectStatement* stmt);
@@ -108,6 +123,11 @@ class StatementTranslator {
   // Convert an hsql::Expr literal (int, float, string, null, unary-minus)
   // into a type::Value.  Shared by DML translator and predicate builder.
   static type::Value ExprToValue(const hsql::Expr* expr);
+
+    void AnnotatePlanShardRouting(planner::AbstractPlan* plan) const;
+    void AddRoutedGroupsForScan(const std::string& table_name,
+                                                            const planner::PredicateExpression* predicate,
+                                                            std::set<uint64_t>& out_groups) const;
 };
 
 }  // namespace parser

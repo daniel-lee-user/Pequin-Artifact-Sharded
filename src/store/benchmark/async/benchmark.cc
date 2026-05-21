@@ -462,6 +462,7 @@ DEFINE_bool(pequin_sign_client_queries, false, "sign query and sync messages"); 
 DEFINE_bool(pequin_use_semantic_cc, true, "use SemanticCC"); //Non-semantic mode is deprecated.
 DEFINE_bool(pequin_use_active_read_set, true, "store only keys that are Active w.r.t. to query predicate");
 
+DEFINE_bool(pequin_use_common_coordinator, false, "set coordinator of multi shard query as shard that is most involved in query");
 
 ///////////////////////////////////////////////////////////
 
@@ -657,12 +658,14 @@ const std::string partitioner_args[] = {
   "warehouse_dist_items",
   "warehouse",
   "rw_sql",
+  "seats_sql",
 };
 const partitioner_t parts[] {
   DEFAULT,
   WAREHOUSE_DIST_ITEMS,
   WAREHOUSE,
-  RW_SQL
+  RW_SQL,
+  SEATS_SQL
 };
 static bool ValidatePartitioner(const char* flagname,
     const std::string &value) {
@@ -1184,6 +1187,12 @@ int main(int argc, char **argv) {
       part = new RWSQLPartitioner(FLAGS_num_tables);
       break;
     }
+    case SEATS_SQL:
+    {
+      UW_ASSERT(benchMode == BENCH_SEATS_SQL);
+      part = new SeatsSQLPartitioner(rand);
+      break;
+    }
     default:
       NOT_REACHABLE();
   }
@@ -1608,7 +1617,11 @@ int main(int argc, char **argv) {
                                         FLAGS_indicus_sign_client_proposals,
                                         0,
                                         query_params,
-                                        false); // shouldn't matter whether sharded db is used or not client side (hopefully)
+                                        false,  // shouldn't matter whether sharded db is used or not client side
+                                        false, // send directly to replica doesn't matter for client
+                                        false, // ignore subquery req doesnt matter for client 
+                                        false, // use client sharded data doesnt matter for client
+                                        FLAGS_pequin_use_common_coordinator);
 
         Notice("Warmup secs: %d", FLAGS_warmup_secs);
         client = new pequinstore::Client(config, clientId,

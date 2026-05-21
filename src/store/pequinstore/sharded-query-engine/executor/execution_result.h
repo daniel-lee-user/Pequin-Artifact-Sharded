@@ -1,4 +1,6 @@
 #pragma once
+#include <algorithm>
+#include <cctype>
 #include <vector>
 #include <string>
 #include <memory>
@@ -16,14 +18,30 @@ namespace executor {
 // Represents a tuple from a JOIN - primary keys instead of row indices
 struct JoinTuple {
   std::vector<std::string> primary_keys;  // One primary key per joined table (empty string for NULL)
+  std::vector<std::shared_ptr<const storage::Row>> rows; // Materialized rows to avoid race conditions
   
   JoinTuple() = default;
-  explicit JoinTuple(std::vector<std::string> keys) : primary_keys(std::move(keys)) {}
+  explicit JoinTuple(std::vector<std::string> keys) : primary_keys(std::move(keys)), rows(keys.size(), nullptr) {}
   
+  explicit JoinTuple(std::vector<std::string> keys, std::vector<std::shared_ptr<const storage::Row>> rs) 
+    : primary_keys(std::move(keys)), rows(std::move(rs)) {}
+
   // For 2-way join
   JoinTuple(std::string left_key, std::string right_key) {
     primary_keys.push_back(std::move(left_key));
     primary_keys.push_back(std::move(right_key));
+    rows.push_back(nullptr);
+    rows.push_back(nullptr);
+  }
+  
+  // For 2-way join with materialized rows
+  JoinTuple(std::string left_key, std::string right_key, 
+            std::shared_ptr<const storage::Row> left_row, 
+            std::shared_ptr<const storage::Row> right_row) {
+    primary_keys.push_back(std::move(left_key));
+    primary_keys.push_back(std::move(right_key));
+    rows.push_back(std::move(left_row));
+    rows.push_back(std::move(right_row));
   }
   
 };
@@ -74,6 +92,17 @@ struct JoinMetadata {
       return type::ValueFactory::GetNullValueByType(type::TypeId::INTEGER);
     }
     
+    // First, try extracting directly from materialized tuple rows 
+    if (table_idx < tuple.rows.size() && tuple.rows[table_idx]) {
+        if (!tuple.rows[table_idx]->IsDeleted()) {
+            return tuple.rows[table_idx]->GetValue(col_idx);
+        } else {
+            return type::ValueFactory::GetNullValueByType(type::TypeId::INTEGER);
+        }
+    }
+    
+    // Fallback to table lookup for lazy materialization
+    Panic("Falling back to table lookup");
     auto row = tables[table_idx]->LookupByKey(
         tuple.primary_keys[table_idx], version_id, include_purged);
     
@@ -217,9 +246,51 @@ struct ExecutionResult {
   std::vector<int> BuildProjectionMap() const {
     std::vector<int> map;
     map.reserve(column_names.size());
+
+    auto to_lower = [](const std::string &in) {
+      std::string out = in;
+      std::transform(out.begin(), out.end(), out.begin(),
+                     [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+      return out;
+    };
+    auto strip_qualifier = [](const std::string &in) {
+      size_t dot = in.rfind('.');
+      if (dot != std::string::npos && dot + 1 < in.size()) {
+        return in.substr(dot + 1);
+      }
+      return in;
+    };
+
     if (schema) {
-      for (const auto& col_name : column_names) {
-        map.push_back(schema->GetColumnIndex(col_name));
+      const auto &schema_cols = schema->GetColumns();
+      for (size_t i = 0; i < column_names.size(); ++i) {
+        const std::string &col_name = column_names[i];
+
+        int phys = schema->GetColumnIndex(col_name);
+
+        if (phys < 0 && i < unqual_column_names.size()) {
+          phys = schema->GetColumnIndex(unqual_column_names[i]);
+        }
+
+        if (phys < 0) {
+          const std::string stripped = strip_qualifier(col_name);
+          if (stripped != col_name) {
+            phys = schema->GetColumnIndex(stripped);
+          }
+        }
+
+        if (phys < 0) {
+          const std::string target_lc = to_lower(strip_qualifier(
+              (i < unqual_column_names.size()) ? unqual_column_names[i] : col_name));
+          for (size_t c = 0; c < schema_cols.size(); ++c) {
+            if (to_lower(schema_cols[c].name) == target_lc) {
+              phys = static_cast<int>(c);
+              break;
+            }
+          }
+        }
+
+        map.push_back(phys);
       }
     } else {
       for (size_t i = 0; i < column_names.size(); ++i) {
@@ -235,6 +306,11 @@ struct ExecutionResult {
   const type::Value& GetProjectedValue(const ResultRow& row, size_t projected_idx) const {
     if (row.row_ptr && schema) {
       int phys = schema->GetColumnIndex(column_names[projected_idx]);
+      if (phys < 0) {
+        static const type::Value kNullVarchar =
+            type::ValueFactory::GetNullValueByType(type::TypeId::VARCHAR);
+        return kNullVarchar;
+      }
       return row.row_ptr->GetValue(phys);
     }
     return row.GetValue(projected_idx);
@@ -244,6 +320,11 @@ struct ExecutionResult {
   const type::Value& GetProjectedValue(const ResultRow& row, size_t projected_idx,
                                        const std::vector<int>& proj_map) const {
     if (row.row_ptr && schema) {
+      if (projected_idx >= proj_map.size() || proj_map[projected_idx] < 0) {
+        static const type::Value kNullVarchar =
+            type::ValueFactory::GetNullValueByType(type::TypeId::VARCHAR);
+        return kNullVarchar;
+      }
       return row.row_ptr->GetValue(proj_map[projected_idx]);
     }
     return row.GetValue(projected_idx);
@@ -282,7 +363,14 @@ struct ExecutionResult {
         if (table_idx >= tuple.primary_keys.size() || tuple.primary_keys[table_idx].empty()) {
           continue;
         }
+        
+        if (table_idx < tuple.rows.size() && tuple.rows[table_idx] != nullptr) {
+            tuple_rows[table_idx] = tuple.rows[table_idx];
+            continue;
+        }
+        
         storage::Table* table = join_metadata->tables[table_idx];
+        Panic("Table lookup in materialize join result");
         tuple_rows[table_idx] = table->LookupByKey(
             tuple.primary_keys[table_idx], version_id, this->include_purged);
       }

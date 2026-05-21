@@ -36,6 +36,7 @@
 #include "store/pequinstore/common.h"
 #include <sys/time.h>
 #include <algorithm>
+#include <random>
 
 #include "store/common/query_result/query_result.h"
 #include "store/common/query_result/query_result_proto_wrapper.h"
@@ -44,6 +45,95 @@
 namespace pequinstore {
 
 using namespace std;
+
+namespace {
+
+uint64_t PickSeatsCoordinatorGroup(const std::string &query,
+                                   const std::vector<std::string> &query_tables,
+                                   Partitioner *part,
+                                   uint64_t nshards,
+                                   uint64_t ngroups,
+                                   const std::vector<int> &txnGroups,
+                                   bool *route_all_groups,
+                                   std::set<uint64_t> *routed_group_set) {
+  std::map<uint64_t, uint64_t> group_scores;
+  uint64_t all_shards_table_count = 0;
+
+  *route_all_groups = query_tables.empty();
+
+  for (const auto &table_name : query_tables) {
+    Debug("Query table is %s", table_name.c_str());
+    std::string t = table_name;
+    std::transform(t.begin(), t.end(), t.begin(), ::tolower);
+
+    if (t == "item" || t == "country" || t == "airport" ||
+        t == "airport_distance" || t == "airline") {
+      ++all_shards_table_count;
+      continue;
+    }
+
+    uint64_t partition = (*part)(table_name, query, nshards, -1, txnGroups, false);
+    Debug("partition is %lu", partition);
+
+    if (partition == kAllShardsPartition) {
+      *route_all_groups = true;
+      ++all_shards_table_count;
+      continue;
+    }
+
+    uint64_t routed_group = partition % ngroups;
+    routed_group_set->insert(routed_group);
+    ++group_scores[routed_group];
+  }
+
+  std::vector<uint64_t> best_groups;
+  uint64_t best_score = 0;
+  bool have_score = false;
+
+  std::mt19937 rng(std::random_device{}());
+
+  auto consider = [&](uint64_t g, uint64_t score) {
+    if (!have_score || score > best_score) {
+      best_score = score;
+      best_groups.clear();
+      best_groups.push_back(g);
+      have_score = true;
+    } else if (have_score && score == best_score) {
+      best_groups.push_back(g);
+    }
+  };
+
+  if (*route_all_groups) {
+    for (uint64_t g = 0; g < ngroups; ++g) {
+      uint64_t score = group_scores[g] + all_shards_table_count;
+      consider(g, score);
+    }
+  } else {
+    for (uint64_t g : *routed_group_set) {
+      uint64_t score = group_scores[g];
+      consider(g, score);
+    }
+  }
+
+  if (!have_score || best_groups.empty()) {
+    Debug("no score, picking random group");
+    std::uniform_int_distribution<uint64_t> dist(0, ngroups - 1);
+    return dist(rng);
+  }
+
+  std::uniform_int_distribution<size_t> dist(0, best_groups.size() - 1);
+  return best_groups[dist(rng)];
+}
+// constexpr uint64_t kSlowQueryThresholdUs = 5000;
+
+// uint64_t NowMonotonicMicros() {
+//   struct timespec ts;
+//   clock_gettime(CLOCK_MONOTONIC, &ts);
+//   return static_cast<uint64_t>(ts.tv_sec) * 1000 * 1000 +
+//          static_cast<uint64_t>(ts.tv_nsec / 1000);
+// }
+
+}  // namespace
 
 //TODO: add argument for p1Timeout, pass down to Shardclient as well.
 Client::Client(transport::Configuration *config, uint64_t id, int nShards,
@@ -438,20 +528,18 @@ void Client::QueryInternal(const std::string &query, const query_callback &qcb,
 
     query_seq_num++;
 
-    if(PROFILING_LAT){
-     struct timespec ts_start;
-    clock_gettime(CLOCK_MONOTONIC, &ts_start);
-    uint64_t query_start_ms = ts_start.tv_sec * 1000 * 1000 + ts_start.tv_nsec / 1000;
-    query_start_times[query_seq_num] = query_start_ms;
-   }
+    // query_start_times[query_seq_num] = NowMonotonicMicros();
 
 
     //TEST: Set TS only at the end.
     //txn.mutable_timestamp()->set_timestamp(timeServer.GetTime());
 
+    // std::string rewritten_query = sql_interpreter.NormalizeReadQuery(query);
+    Debug("Querying query %s", query.c_str());
+
     txn.set_last_query_seq(query_seq_num);
     Debug("Query[%lu:%lu:%lu] (client:tx-seq:query-seq). TS: [%lu:%lu]: %s.", 
-            client_id, client_seq_num, query_seq_num, txn.timestamp().timestamp(), txn.timestamp().id(), query.c_str());
+          client_id, client_seq_num, query_seq_num, txn.timestamp().timestamp(), txn.timestamp().id(), query.c_str());
 
  
     // Contact the appropriate shard to execute the query on.
@@ -485,6 +573,7 @@ void Client::QueryInternal(const std::string &query, const query_callback &qcb,
 
 
         Debug("Supply point query result from cache! (Query seq: %d)", query_seq_num);
+        // query_start_times.erase(query_seq_num);
         auto res = new sql::QueryResultProtoWrapper(itr->second);
         qcb(REPLY_OK, res);
         return;
@@ -495,6 +584,7 @@ void Client::QueryInternal(const std::string &query, const query_callback &qcb,
       auto itr = scan_read_cache.find(query);
       if(itr != scan_read_cache.end()){
         Debug("Supply scan query result from cache! (Query seq: %d). Query: %s", query_seq_num, query.c_str());
+        // query_start_times.erase(query_seq_num);
         auto res = new sql::QueryResultProtoWrapper(itr->second);
         qcb(REPLY_OK, res);
         return;
@@ -505,12 +595,85 @@ void Client::QueryInternal(const std::string &query, const query_callback &qcb,
       // Contact the appropriate shard to get the value.
     std::vector<int> txnGroups(txn.involved_groups().begin(), txn.involved_groups().end());
 
-    //Invoke partitioner function to figure out which group/shard we need to request from. 
-    int target_group = (*part)(pendingQuery->table_name, query, nshards, -1, txnGroups, false) % ngroups;
-    //if(target_group != 0) Panic("Trying to use a Shard other than 0");   //FIXME: Remove: Just for testing single-shard setup currently
+    // Invoke the partitioner once per table touched by the query and union groups.
+    std::vector<std::string> query_tables;
+    sql_interpreter.GetQueryTables(query, query_tables);
+    if (query_tables.empty() && !pendingQuery->table_name.empty()) {
+      query_tables.push_back(pendingQuery->table_name);
+    }
+    uint64_t coordinator_group = 0;
+    std::set<uint64_t> routed_group_set;
+    bool route_all_groups = query_tables.empty();
+    bool has_coordinator_hint = false;
+    uint64_t coordinator_hint = 0;
+    std::vector<uint64_t> routed_groups;
+    if(params.use_common_coordinator) {
+      coordinator_group = PickSeatsCoordinatorGroup(
+        query,
+        query_tables,
+        part,
+        nshards,
+        ngroups,
+        txnGroups,
+        &route_all_groups,
+        &routed_group_set);
+    } else {
+      for (const auto &table_name : query_tables) {
+        Debug("Query table is %s", table_name.c_str());
+        uint64_t partition = (*part)(table_name, query, nshards, -1, txnGroups, false);
+        Debug("partition is %lu", partition);
+        if (partition == kAllShardsPartition) {
+          route_all_groups = true;
+          continue;
+        }
+        uint64_t routed_group = partition % ngroups;
+        routed_group_set.insert(routed_group);
+        if (!has_coordinator_hint) {
+          has_coordinator_hint = true;
+          coordinator_hint = routed_group;
+        }
+      }
+    }
 
-    std::vector<uint64_t> involved_groups = {target_group};
-    pendingQuery->SetInvolvedGroups(involved_groups);
+    if (route_all_groups) {
+      Debug("Route query to all groups (table_count=%zu) for query %s", query_tables.size(), query.c_str());
+      if(query.find("frequent_flyer") != std::string::npos) {
+        stats.Increment("single_shard_query");
+      } else {
+        stats.Increment("multi_shard_query");
+      }
+      for (uint64_t g = 0; g < static_cast<uint64_t>(ngroups); ++g) {
+        // Warning("Route group added %d for query %s", g, query.c_str());
+        routed_groups.push_back(g);
+      }
+    } else {
+      routed_groups.assign(routed_group_set.begin(), routed_group_set.end());
+      stats.Increment("single_shard_query");
+    }
+
+    if (routed_groups.empty()) {
+      // Conservative fallback if parser could not infer any table/group.
+      for (uint64_t g = 0; g < static_cast<uint64_t>(ngroups); ++g) {
+        routed_groups.push_back(g);
+      }
+      Debug("Routing fallback to all groups because no partition could be inferred for query: %s", query.c_str());
+    }
+
+    // Client is the source of truth for coordinator election.
+    // Even if multiple groups are relevant, dispatch the query to exactly one
+    // coordinator group and let it orchestrate cross-group work.
+    UW_ASSERT(!routed_groups.empty());
+    if(!params.use_common_coordinator) {
+      coordinator_group = has_coordinator_hint ? coordinator_hint : routed_groups.front();
+    }
+    std::vector<uint64_t> coordinator_only{coordinator_group};
+    pendingQuery->SetInvolvedGroups(coordinator_only);
+
+    pendingQuery->queryMsg.clear_initial_target_groups();
+    for (const auto &g : routed_groups) {
+      pendingQuery->queryMsg.add_initial_target_groups(g);
+    }
+
     Debug("[group %i] designated as Query Execution Manager for query [%lu:%lu]", pendingQuery->queryMsg.query_manager(), client_seq_num, query_seq_num);
     pendingQuery->SetQueryId(this);
 
@@ -571,17 +734,24 @@ void Client::QueryInternal(const std::string &query, const query_callback &qcb,
 void Client::PointQueryResultCallback(PendingQuery *pendingQuery,  
                                   int status, const std::string &key, const std::string &result, const Timestamp &read_time, const proto::Dependency &dep, bool hasDep, bool addReadSet) 
 { 
-  
-   if(PROFILING_LAT){
-     struct timespec ts_start;
-    clock_gettime(CLOCK_MONOTONIC, &ts_start);
-    uint64_t query_end_ms = ts_start.tv_sec * 1000 * 1000 + ts_start.tv_nsec / 1000;
-    
-    //Should not take more than 1 ms (already generous) to parse and prepare.
-    auto duration = query_end_ms - query_start_times[pendingQuery->queryMsg.query_seq_num()];    //TODO: Store query_start_ms in some map.Look it up via query seq num!.
-    // Warning("Query[%d] exec latency in ms [%d]. in us [%d]", pendingQuery->queryMsg.query_seq_num(), duration/1000, duration);
-    // if(duration > 20000) Warning("PointQuery exec exceeded 20ms");
-  }
+  // const uint64_t query_seq = pendingQuery->queryMsg.query_seq_num();
+  // auto start_it = query_start_times.find(query_seq);
+  // if (start_it != query_start_times.end()) {
+  //   const uint64_t total_us = NowMonotonicMicros() - start_it->second;
+  //   if (total_us > kSlowQueryThresholdUs) {
+  //     Debug("Slow query execution on client: Query[%lu:%lu:%lu] total_us=%lu is_point=1 retry_version=%lu coordinator_group=%lu target_group_count=%d cache_result=%d query=%s",
+  //             client_id,
+  //             client_seq_num,
+  //             query_seq,
+  //             total_us,
+  //             pendingQuery->version,
+  //             pendingQuery->queryMsg.query_manager(),
+  //             pendingQuery->queryMsg.initial_target_groups_size(),
+  //             pendingQuery->cache_result,
+  //             pendingQuery->queryMsg.query_cmd().c_str());
+  //   }
+  //   query_start_times.erase(start_it);
+  // }
 
   if (addReadSet) { 
     //Note: We must add to read set even if result = empty (i.e. there was no write). In that case, mutable_read time will be empty. (default = 0)
@@ -641,15 +811,6 @@ void Client::QueryResultCallback(PendingQuery *pendingQuery,
                                   int status, int group, proto::ReadSet *query_read_set, std::string &result_hash, std::string &result, bool success) 
 { 
 
-  if(PROFILING_LAT){
-     struct timespec ts_start;
-    clock_gettime(CLOCK_MONOTONIC, &ts_start);
-    uint64_t query_end_ms = ts_start.tv_sec * 1000 * 1000 + ts_start.tv_nsec / 1000;
-    
-    //Should not take more than 1 ms (already generous) to parse and prepare.
-    auto duration = query_end_ms - query_start_times[pendingQuery->queryMsg.query_seq_num()]; ;
-    //Warning("Query[%d] exec latency in ms [%d]. in us [%d]", pendingQuery->queryMsg.query_seq_num(), duration/1000, duration);
-  }
       //FIXME: If success: add readset/result hash to datastructure. If group==query manager, record result. If all shards received ==> upcall. 
       //If failure: re-set datastructure and try again. (any shard can report failure to sync)
       //Note: Ongoing shard clients PendingQuery implicitly maps to current retry_version
@@ -663,7 +824,7 @@ void Client::QueryResultCallback(PendingQuery *pendingQuery,
   UW_ASSERT(pendingQuery != nullptr);
   if(!success){ //Retry query
     delete query_read_set;
-    Debug("[group %i] Reported failure for QuerySync [seq : ver] [%lu : %lu] \n", group, pendingQuery->queryMsg.query_seq_num(), pendingQuery->version);
+    Warning("[group %i] Reported failure for QuerySync [seq : ver] [%lu : %lu] \n", group, pendingQuery->queryMsg.query_seq_num(), pendingQuery->version);
     RetryQuery(pendingQuery);
     return;
   }      
@@ -683,6 +844,27 @@ void Client::QueryResultCallback(PendingQuery *pendingQuery,
 
   //wait for all shard read-sets to arrive before reporting result. (Realistically result shard replies last, since it has to coordinate data transfer for computation)
   if(pendingQuery->involved_groups.size() != pendingQuery->group_replies) return;
+
+  // const uint64_t query_seq = pendingQuery->queryMsg.query_seq_num();
+  // auto start_it = query_start_times.find(query_seq);
+  // if (start_it != query_start_times.end()) {
+  //   const uint64_t total_us = NowMonotonicMicros() - start_it->second;
+  //   if (total_us > kSlowQueryThresholdUs) {
+  //     Debug("Slow query execution on client: Query[%lu:%lu:%lu] total_us=%lu is_point=%d retry_version=%lu coordinator_group=%lu target_group_count=%d cache_result=%d final_reply_groups=%zu query=%s",
+  //             client_id,
+  //             client_seq_num,
+  //             query_seq,
+  //             total_us,
+  //             pendingQuery->is_point,
+  //             pendingQuery->version,
+  //             pendingQuery->queryMsg.query_manager(),
+  //             pendingQuery->queryMsg.initial_target_groups_size(),
+  //             pendingQuery->cache_result,
+  //             pendingQuery->involved_groups.size(),
+  //             pendingQuery->queryMsg.query_cmd().c_str());
+  //   }
+  //   query_start_times.erase(start_it);
+  // }
 
   
   Debug("Received all required group replies for QuerySync[%lu:%lu] (seq:ver). UPCALLING \n", group, pendingQuery->queryMsg.query_seq_num(), pendingQuery->version);
@@ -1618,11 +1800,13 @@ void Client::Writeback(PendingRequest *req) {
     }
     if(failureEnabled && result == ABORTED_SYSTEM){ //--> breaks overall tput???
       stats.Increment("total_abort_byz", 1);
+      Debug("aborted system byz");
       //stats.Increment("total_user_abort_orig_abort", 1);
       //result = ABORTED_USER;
     }
     else if(!failureEnabled && result == ABORTED_SYSTEM){ //--> breaks overall tput???
       stats.Increment("total_abort_honest", 1);
+      Debug("total abort honest");
       //result = ABORTED_USER;
     }
     req->ccb(result);

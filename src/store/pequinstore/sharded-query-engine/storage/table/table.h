@@ -68,47 +68,47 @@ class Table {
     // PURGE OPERATION: Mark existing row as purged (NO new row creation)
     if (is_purge) {
       // Find the EXISTING version to purge at this exact timestamp
-      std::pair<Timestamp, RowValue> existing;
-      if (!version_store_->get(key, vid, existing)) {
-        throw std::runtime_error("Cannot purge non-existent row");
-      }
+      // std::pair<Timestamp, RowValue> existing;
+      // if (!version_store_->get(key, vid, existing)) {
+      //   throw std::runtime_error("Cannot purge non-existent row");
+      // }
       
       // Check if it's already purged (atomic load)
-      if (existing.second.row_ptr->IsPurged()) {
-        throw std::runtime_error("Cannot purge already-purged version");
-      }
-      
-      // Only allow purging uncommitted (prepared) versions
-      if (existing.second.row_ptr->IsCommitted()) {
-        throw std::runtime_error("Cannot purge committed version");
-      }
+      // if (existing.second.row_ptr->IsPurged()) {
+      //   throw std::runtime_error("Cannot purge already-purged version");
+      // }      
 
       // SAFETY: Verify we're purging the EXACT version intended
-      if (vid != existing.first) {
-        throw std::runtime_error("Cannot purge: version mismatch (must purge exact version)");
-      }
+      // if (vid != existing.first) {
+      //   throw std::runtime_error("Cannot purge: version mismatch (must purge exact version)");
+      // }
+
+      // Only allow purging uncommitted (prepared) versions
+      // if (existing.second.row_ptr->IsCommitted()) {
+      //   throw std::runtime_error("Cannot purge committed version");
+      // }
       
-      // CRITICAL: Mark the EXISTING row as purged (atomic store).
-      // This is a monotonic false→true flip. All concurrent readers that
-      // hold a pointer to this row will see purged_==true after this point
-      // (acquire/release ordering on std::atomic<bool>).
-      // No lock needed: the version store's TBB accessor already serializes
-      // the get+put, and the atomic flag ensures visibility.
-      existing.second.row_ptr->MarkPurged();
+      // // CRITICAL: Mark the EXISTING row as purged (atomic store).
+      // // This is a monotonic false→true flip. All concurrent readers that
+      // // hold a pointer to this row will see purged_==true after this point
+      // // (acquire/release ordering on std::atomic<bool>).
+      // // No lock needed: the version store's TBB accessor already serializes
+      // // the get+put, and the atomic flag ensures visibility.
+      // existing.second.row_ptr->MarkPurged();
       
-      // Re-insert the SAME RowValue (with the now-purged row) at the same timestamp
-      // put() will replace the old entry with this updated one atomically
-      key_index_.insert(key);
-      version_store_->put(key, existing.second, vid);
+      // // Re-insert the SAME RowValue (with the now-purged row) at the same timestamp
+      // // put() will replace the old entry with this updated one atomically
+      // key_index_.insert(key);
+      // version_store_->put(key, existing.second, vid); // set replace to true 
       
-      // Return pointer to the existing (now purged) row
-      return existing.second.row_ptr.get();
+      // // Return pointer to the existing (now purged) row
+      // return existing.second.row_ptr.get();
     }
     
     // NORMAL INSERT: Create new row with transaction metadata
-    auto row_ptr = std::make_shared<Row>(std::move(values), committed, 
+    auto row_ptr = std::make_shared<Row>(std::move(values), vid, committed, 
                                          is_deleted, is_purge, txn_digest, force_materialized);
-    row_ptr->SetVersionTimestamp(vid);  // Record the actual write timestamp
+    // row_ptr->SetVersionTimestamp(vid);  // Record the actual write timestamp
     if (commit_proof) {
       row_ptr->SetCommitProof(std::move(commit_proof));
     }
@@ -148,6 +148,7 @@ class Table {
   // Non-purged DELETED versions = "row doesn't exist" (return nullptr immediately)
   // Purged DELETED versions = "delete was undone" (skip to previous version)
   std::shared_ptr<const Row> LookupByKey(const std::string& key, const VersionId& vid, bool include_purged = false) const {
+    UW_ASSERT(!include_purged);
     std::pair<Timestamp, RowValue> result;
     if (!version_store_->get(key, vid, result)) {
       return nullptr;  // No version found
@@ -186,6 +187,7 @@ class Table {
       }
       
       // Found a valid, non-purged, non-deleted version
+      UW_ASSERT(current_ts == result.second.row_ptr->GetVersionTimestamp());
       return result.second.row_ptr;
     }
   }
@@ -320,6 +322,7 @@ class Table {
         result = prev;
         current_ts = prev.first;
       }
+      UW_ASSERT(current_ts == result.second.row_ptr->GetVersionTimestamp());
     }
   }
 
@@ -359,6 +362,7 @@ class Table {
       result = prev;
       current_ts = prev.first;
     }
+    UW_ASSERT(current_ts == result.second.row_ptr->GetVersionTimestamp());
   }
 
  private:

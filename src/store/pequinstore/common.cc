@@ -1976,13 +1976,41 @@ std::string QueryDigest(const proto::Query &query, bool queryHashDigest){
      blake3_hasher_update(&hasher, (unsigned char *) &query_manager,
          sizeof(query_manager));
 
+     uint64_t primary_coordinator_group = query.has_primary_coordinator_group()
+       ? query.primary_coordinator_group()
+       : query_manager;
+     blake3_hasher_update(&hasher, (unsigned char *) &primary_coordinator_group,
+       sizeof(primary_coordinator_group));
+
+     for (const auto &g : query.initial_target_groups()) {
+       uint64_t group_id = g;
+       blake3_hasher_update(&hasher, (unsigned char *) &group_id,
+         sizeof(group_id));
+     }
+
+     if (query.has_relay_query_id()) {
+       const std::string &relay_query_id = query.relay_query_id();
+       blake3_hasher_update(&hasher, (unsigned char *) relay_query_id.data(),
+         relay_query_id.size());
+     }
+     if(query.has_relay_fragment_id()) {
+      uint64_t fragment_id = query.relay_fragment_id();
+      blake3_hasher_update(&hasher, (unsigned char *) &fragment_id,
+        sizeof(fragment_id));
+     }
+
     blake3_hasher_finalize(&hasher, (unsigned char *) &digest[0], BLAKE3_OUT_LEN);
 
     return digest;
   } else {
-    char digestChar[16];
+    char digestChar[24];
     *reinterpret_cast<uint64_t *>(digestChar) = query.client_id();
     *reinterpret_cast<uint64_t *>(digestChar + 8) = query.query_seq_num();
+    if (query.has_relay_fragment_id()) {
+      // Warning("fragment ID is %lu", query.relay_fragment_id());
+      *reinterpret_cast<uint64_t *>(digestChar + 16) = query.relay_fragment_id();
+      return std::string(digestChar, 24);
+    }
     return std::string(digestChar, 16);
   }
 }

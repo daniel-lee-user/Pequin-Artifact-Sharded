@@ -16,6 +16,10 @@
 #include <memory>
 #include <atomic>
 #include <cstdint>
+#include <vector>
+#include <utility>
+
+class Partitioner;
 
 // Forward declarations to avoid pulling in sharded engine headers
 // (which have include-guard collisions with the Peloton query engine).
@@ -29,6 +33,13 @@ namespace pequinstore {
 
 class ShardedTableStore : public TableStore {
  public:
+    struct MergedRowSnapshotDigest {
+        std::string txn_digest;
+        uint64_t timestamp = 0;
+        uint64_t client_id = 0;
+        bool committed = true;
+    };
+
   ShardedTableStore();
   ShardedTableStore(const QueryParameters *query_params, std::string &table_registry_path,
                     find_table_version &&find_table_version,
@@ -66,6 +77,39 @@ class ShardedTableStore : public TableStore {
 
         std::string ExecReadQueryOnMaterializedSnapshot(const std::string &query_statement, const Timestamp &ts, QueryReadSetMgr &readSetMgr,
             const google::protobuf::Map<std::string, proto::ReplicaList> &ss_txns) override;
+
+        void SetRoutingContext(Partitioner *partitioner, uint64_t num_shards, uint64_t num_groups);
+
+        std::vector<std::tuple<uint64_t, std::string, std::string>> DecomposeIntoShardSubqueries(
+            const std::string &query_statement,
+            uint64_t local_group,
+            bool &only_stitch,
+            const std::vector<uint64_t> &initial_target_groups = {});
+
+        // Extract lower-cased, unqualified equality join column pairs using
+        // the DBMS parser+translator path (no regex).
+        std::vector<std::pair<std::string, std::string>> ExtractJoinEqualityPairs(
+            const std::string &query_statement,
+            uint64_t local_group);
+
+        bool MergeJoinPayloads(const std::string &original_query,
+            const std::unordered_map<std::string, std::vector<std::string>> &table_payloads,
+            std::string &merged_result);
+
+        bool MergeShardResultsAndReExecute(
+            const std::string &original_query,
+            const std::unordered_map<std::string, std::vector<std::string>> &table_payloads,
+            const Timestamp &query_ts,
+            std::string &merged_result,
+            std::shared_ptr<sharddb::pipeline::ExecutionPipeline> pipeline = nullptr);
+
+        std::pair<std::shared_ptr<sharddb::catalog::Catalog>, std::shared_ptr<sharddb::pipeline::ExecutionPipeline>>
+            CreateTempPipelineWithTables(const std::unordered_set<std::string> &table_names);
+
+        // Returns PK and single-column secondary-index columns suitable for
+        // point/probe lookup generation.
+        bool GetProbeableLookupColumns(const std::string &table_name,
+                                       std::vector<std::string> &columns_out);
         //TODO: in this read; only read if txn-id of tuple in snapshot. Allow to read "materialized" visibility
 
         //DEPRECATED:

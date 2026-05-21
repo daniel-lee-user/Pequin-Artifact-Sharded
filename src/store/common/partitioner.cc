@@ -29,7 +29,176 @@
 #include "lib/message.h"
 #include "store/common/table_kv_encoder.h"
 #include <iostream>
+#include <memory>
+#include <cctype>
 #include <string_view>
+
+namespace {
+
+// class DefaultClientQueryPartitioner : public ClientQueryPartitioner {
+//  public:
+//   explicit DefaultClientQueryPartitioner(Partitioner *server_partitioner)
+//       : server_partitioner_(server_partitioner) {
+//     UW_Assert(server_partitioner_ != nullptr);
+//   }
+
+//   void GetInvolvedGroups(const std::string &table_name,
+//       const std::string &query, uint64_t numShards, uint64_t numGroups,
+//       const std::vector<int> &txnGroups,
+//       std::vector<uint64_t> &involved_groups) const override {
+//     involved_groups.clear();
+//     uint64_t partition = (*server_partitioner_)(table_name, query, numShards, -1,
+//         txnGroups, false);
+//     if (partition == kAllShardsPartition) {
+//       for (uint64_t g = 0; g < numGroups; ++g) {
+//         involved_groups.push_back(g);
+//       }
+//       return;
+//     }
+//     involved_groups.push_back(partition % numGroups);
+//   }
+
+//  private:
+//   Partitioner *server_partitioner_;
+// };
+
+inline std::string ToLowerAscii(std::string s) {
+  for (char &c : s) {
+    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  }
+  return s;
+}
+
+
+bool TryParseUint64(const std::string &raw, uint64_t &value) {
+  if (raw.empty()) return false;
+  size_t start = 0;
+  size_t end = raw.size();
+  if (raw[start] == '\'' || raw[start] == '"') {
+    ++start;
+  }
+  if (end > start && (raw[end - 1] == '\'' || raw[end - 1] == '"' || raw[end - 1] == ';')) {
+    --end;
+  }
+  while (start < end && std::isspace(static_cast<unsigned char>(raw[start]))) ++start;
+  while (end > start && std::isspace(static_cast<unsigned char>(raw[end - 1]))) --end;
+  if (start >= end) return false;
+  for (size_t i = start; i < end; ++i) {
+    if (!std::isdigit(static_cast<unsigned char>(raw[i]))) {
+      return false;
+    }
+  }
+  value = std::stoull(raw.substr(start, end - start));
+  return true;
+}
+
+bool TryExtractEqColumnValue(const std::string &query_lower,
+    const std::string &column_name, uint64_t &value) {
+  auto trim = [](const std::string &s) {
+    size_t b = 0;
+    size_t e = s.size();
+    while (b < e && std::isspace(static_cast<unsigned char>(s[b]))) ++b;
+    while (e > b && std::isspace(static_cast<unsigned char>(s[e - 1]))) --e;
+    return s.substr(b, e - b);
+  };
+
+  auto normalize_ident = [&trim](std::string token) {
+    token = trim(token);
+    if (token.empty()) return token;
+    size_t dot = token.rfind('.');
+    if (dot != std::string::npos && dot + 1 < token.size()) {
+      token = token.substr(dot + 1);
+    }
+    return token;
+  };
+
+  const auto is_token_char = [](char c) {
+    return std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '.' ||
+           c == '\'' || c == '"';
+  };
+
+  size_t eq_pos = 0;
+  while (eq_pos < query_lower.size()) {
+    eq_pos = query_lower.find('=', eq_pos);
+    if (eq_pos == std::string::npos) {
+      break;
+    }
+
+    size_t lhs_end = eq_pos;
+    while (lhs_end > 0 && std::isspace(static_cast<unsigned char>(query_lower[lhs_end - 1]))) {
+      --lhs_end;
+    }
+    size_t lhs_start = lhs_end;
+    while (lhs_start > 0 && is_token_char(query_lower[lhs_start - 1])) {
+      --lhs_start;
+    }
+
+    size_t rhs_start = eq_pos + 1;
+    while (rhs_start < query_lower.size() &&
+           std::isspace(static_cast<unsigned char>(query_lower[rhs_start]))) {
+      ++rhs_start;
+    }
+    size_t rhs_end = rhs_start;
+    while (rhs_end < query_lower.size() && is_token_char(query_lower[rhs_end])) {
+      ++rhs_end;
+    }
+
+    if (lhs_start < lhs_end && rhs_start < rhs_end) {
+      const std::string lhs_token = trim(query_lower.substr(lhs_start, lhs_end - lhs_start));
+      const std::string rhs_token = trim(query_lower.substr(rhs_start, rhs_end - rhs_start));
+
+      if (normalize_ident(lhs_token) == column_name && TryParseUint64(rhs_token, value)) {
+        return true;
+      }
+      if (normalize_ident(rhs_token) == column_name && TryParseUint64(lhs_token, value)) {
+        return true;
+      }
+    }
+
+    ++eq_pos;
+  }
+  return false;
+}
+
+uint64_t PickReplicatedShard(uint64_t nshards, int group,
+    const std::vector<int> &txnGroups, std::mt19937 &rd) {
+  if (group != -1) {
+    return static_cast<uint64_t>(group);
+  }
+  if (!txnGroups.empty()) {
+    size_t idx = std::uniform_int_distribution<size_t>(0, txnGroups.size() - 1)(rd);
+    return static_cast<uint64_t>(txnGroups[idx]);
+  }
+  return std::uniform_int_distribution<uint64_t>(0, nshards - 1)(rd);
+}
+
+bool TryExtractNthDelimitedToken(const std::string &input, size_t token_idx,
+    std::string &out) {
+  // token_idx: 0 is first token after table code.
+  size_t pos = input.find(unique_delimiter);
+  if (pos == std::string::npos) return false;
+  size_t start = pos + unique_delimiter.size();
+  for (size_t i = 0; i < token_idx; ++i) {
+    size_t next = input.find(unique_delimiter, start);
+    if (next == std::string::npos) return false;
+    start = next + unique_delimiter.size();
+  }
+  size_t end = input.find(unique_delimiter, start);
+  if (end == std::string::npos) {
+    out = input.substr(start);
+  } else {
+    out = input.substr(start, end - start);
+  }
+  return !out.empty();
+}
+
+}  // namespace
+
+// std::unique_ptr<ClientQueryPartitioner> CreateClientQueryPartitioner(
+//     Partitioner *server_partitioner) {
+//   UW_Assert(server_partitioner != nullptr);
+//   return std::make_unique<DefaultClientQueryPartitioner>(server_partitioner);
+// }
 
 uint64_t DefaultPartitioner::operator()(const std::string &key, uint64_t nshards,
     int group, const std::vector<int> &txnGroups) {
@@ -416,6 +585,107 @@ uint64_t WarehouseSQLPartitioner::operator()(const std::string &table_name, cons
         return 0UL;
       }
   }
+}
+
+uint64_t SeatsSQLPartitioner::operator()(const std::string &table_name,
+    const std::string &input, uint64_t nshards, int group,
+    const std::vector<int> &txnGroups, bool is_key) {
+  if (nshards == 1) return 0;
+
+  // Load-time routing may provide only encoded keys (e.g., "0#1") and leave
+  // table_name empty. In that case, derive the table name from the encoded
+  // table-id prefix before applying table-specific routing rules.
+  std::string effective_table_name = table_name;
+  if (is_key && effective_table_name.empty()) {
+    const size_t delim_pos = input.find(unique_delimiter);
+    if (delim_pos != std::string::npos && delim_pos > 0) {
+      const std::string table_numeric = input.substr(0, delim_pos);
+      effective_table_name = *DecodeTable(table_numeric);
+    }
+  }
+
+  const std::string table_name_lower = ToLowerAscii(effective_table_name);
+  if (is_replicated_table(table_name_lower)) {
+    return PickReplicatedShard(nshards, group, txnGroups, rd);
+  }
+
+  uint64_t shard_id = 0;
+  bool has_route = false;
+
+  if (is_key) {
+    std::string token;
+    if (table_name_lower == "reservation") {
+      if (TryExtractNthDelimitedToken(input, 2, token) && TryParseUint64(token, shard_id)) {
+        has_route = true;
+      }
+    } else if (table_name_lower == "customer" || table_name_lower == "frequent_flyer" ||
+               table_name_lower == "flight") {
+      if (TryExtractNthDelimitedToken(input, 0, token) && TryParseUint64(token, shard_id)) {
+        has_route = true;
+      }
+    }
+  } else {
+    const std::string query_lower = ToLowerAscii(input);
+    Debug("query lower is %s", query_lower.c_str());
+    if (table_name_lower == "reservation") {
+      has_route = TryExtractEqColumnValue(query_lower, "r_f_id", shard_id);
+    } else if (table_name_lower == "customer") {
+      has_route = TryExtractEqColumnValue(query_lower, "c_id", shard_id) ||
+                  TryExtractEqColumnValue(query_lower, "c_id_str", shard_id);
+      Debug("has customer ID %lu", has_route);
+    } else if (table_name_lower == "frequent_flyer") {
+      has_route = TryExtractEqColumnValue(query_lower, "ff_c_id", shard_id) ||
+                  TryExtractEqColumnValue(query_lower, "ff_c_id_str", shard_id);
+      Debug("has route %lu", has_route);
+    } else if (table_name_lower == "flight") {
+      has_route = TryExtractEqColumnValue(query_lower, "f_id", shard_id);
+    }
+  }
+
+  if (!has_route) {
+    if (is_key) {
+      Panic("SeatsSQLPartitioner failed to parse key route. table: %s, input: %s",
+          effective_table_name.c_str(), input.c_str());
+      return 0;
+    }
+    Debug("Does not have route");
+    return kAllShardsPartition;
+  }
+  return shard_id % nshards;
+}
+
+uint64_t SeatsSQLPartitioner::operator()(const std::string &table_name,
+    const google::protobuf::RepeatedPtrField<std::string> &col_values,
+    uint64_t nshards, int group, const std::vector<int> &txnGroups) {
+  if (nshards == 1) return 0;
+
+  const std::string table_name_lower = ToLowerAscii(table_name);
+  if (is_replicated_table(table_name_lower)) {
+    return PickReplicatedShard(nshards, group, txnGroups, rd);
+  }
+
+  uint64_t shard_id = 0;
+  bool has_route = false;
+
+  if (table_name_lower == "reservation") {
+    if (col_values.size() >= 3) {
+      has_route = TryParseUint64(col_values.Get(2), shard_id);
+    } else if (col_values.size() >= 1) {
+      // Best-effort fallback for partial update payloads.
+      has_route = TryParseUint64(col_values.Get(col_values.size() - 1), shard_id);
+    }
+  } else if (table_name_lower == "customer" || table_name_lower == "frequent_flyer" ||
+             table_name_lower == "flight") {
+    if (col_values.size() >= 1) {
+      has_route = TryParseUint64(col_values.Get(0), shard_id);
+    }
+  }
+
+  if (!has_route) {
+    Panic("SeatsSQLPartitioner failed to parse row-update route. table: %s", table_name.c_str());
+    return 0;
+  }
+  return shard_id % nshards;
 }
 
 

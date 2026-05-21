@@ -81,9 +81,9 @@ bool HashJoinExecutor::Execute(
       }
 
       if (build_on_right) {
-        join_tuples.emplace_back(probe_data.primary_key, build_data.primary_key);
+        join_tuples.emplace_back(probe_data.primary_key, build_data.primary_key, probe_data.row_holder, build_data.row_holder);
       } else {
-        join_tuples.emplace_back(build_data.primary_key, probe_data.primary_key);
+        join_tuples.emplace_back(build_data.primary_key, probe_data.primary_key, build_data.row_holder, probe_data.row_holder);
       }
     }
   }

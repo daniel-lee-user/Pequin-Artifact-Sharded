@@ -386,6 +386,10 @@ std::string generateReadSetSingleHash(const proto::ReadSet &query_read_set);
 std::string generateReadSetSingleHash(const std::map<std::string, TimestampMessage> &read_set);
 std::string generateReadSetMerkleRoot(const std::map<std::string, TimestampMessage> &read_set, uint64_t branch_factor);
 
+inline bool IsSeatsReplicatedTable(const std::string &table_name_lower) {
+return table_name_lower == "country" || table_name_lower == "airport" ||
+    table_name_lower == "airport_distance" || table_name_lower == "airline";
+}
 
 void CompressTxnIds(std::vector<uint64_t>&txn_ts);
 std::vector<uint64_t> DecompressTxnIds();
@@ -416,7 +420,7 @@ inline static bool sortReadSetByKey(const ReadMessage &lhs, const ReadMessage &r
         //Note: What about an app corner case in which you want to read your own write? Such reads don't have to be added to Read Set -- they are valid by default.
         //Note: See ShardClient "BufferGet" -- we either read our own write, or read previously read value => thus it is impossible to read 2 different TS. We don't add such reads to ReadSet
              //Panic("duplicate read set key with different TS");
-             Warning("Read key %s twice with same version. V1:[%lu:%lu]. V2:[%lu:%lu]", lhs.key().c_str(), lhs.readtime().timestamp(), lhs.readtime().id(), rhs.readtime().timestamp(), rhs.readtime().id());
+             Debug("Read key %s twice with same version. V1:[%lu:%lu]. V2:[%lu:%lu]", lhs.key().c_str(), lhs.readtime().timestamp(), lhs.readtime().id(), rhs.readtime().timestamp(), rhs.readtime().id());
              //throw std::runtime_error("Read set contains two reads of the same key with different timestamp");
         }
         // if(lhs.readtime().timestamp() > 0 || rhs.readtime().timestamp() >0){
@@ -532,7 +536,7 @@ struct QueryReadSetMgr {
             proto::Dependency *add_dep = read_set->add_deps();
             add_dep->set_involved_group(groupIdx);
             add_dep->mutable_write()->set_prepared_txn_digest(tx_id);
-            Debug("Adding Dep: %s", BytesToHex(tx_id, 16).c_str());
+            // Debug("Adding Dep: %s", BytesToHex(tx_id, 16).c_str());
             add_dep->mutable_write()->clear_prepared_timestamp();
             //Note: Send merged TS.
             if(useOptimisticId){
@@ -631,6 +635,20 @@ struct QueryReadSetMgr {
       bool useOptimisticId;
 };
 
+struct mean_tracker {
+    mean_tracker() : sum(0), count(0) {}
+    uint64_t sum;
+    uint64_t count;
+    void add(uint64_t value) {
+        sum += value;
+        count++;
+    }
+    double mean() const {
+        if (count == 0) return 0;
+        return static_cast<double>(sum) / count;
+    }
+};
+
 // enum InjectFailureType {
 //   CLIENT_EQUIVOCATE = 0,
 //   CLIENT_CRASH = 1,
@@ -690,16 +708,22 @@ typedef struct QueryParameters {
     const bool useColVersions;
     const uint64_t monotonicityGrace;     //first grace: writes within are considered monotonic
     const uint64_t non_monotonicityGrace; //second grace: writes within are not considered monotonic, but still accepted.
+    const bool enableProfiling;
+    const uint64_t profilingReportEvery;
+    const uint64_t profilingSlowQueryThresholdUs;
+    const uint64_t leftProbeThreshold;
 
     QueryParameters(bool sql_mode, uint64_t syncQuorum, uint64_t queryMessages, uint64_t mergeThreshold, uint64_t syncMessages, uint64_t resultQuorum, uint32_t retryLimit, size_t snapshotPrepared_k,
         bool eagerExec_, bool eagerPointExec, bool eagerPlusSnapshot_, bool simulateFailEagerPlusSnapshot, bool forceReadFromSnapshot, bool readPrepared, bool cacheReadSet, bool optimisticTxID, 
         bool compressOptimisticTxIDs, bool mergeActiveAtClient, 
-        bool signClientQueries, bool signReplicaToReplicaSync, bool parallel_queries, bool useSemanticCC, bool useActiveReadSet, uint64_t monotonicityGrace, uint64_t non_monotonicityGrace) : 
+        bool signClientQueries, bool signReplicaToReplicaSync, bool parallel_queries, bool useSemanticCC, bool useActiveReadSet, uint64_t monotonicityGrace, uint64_t non_monotonicityGrace,
+        bool enableProfiling, uint64_t profilingReportEvery, uint64_t profilingSlowQueryThresholdUs, uint64_t leftProbeThreshold) : 
         sql_mode(sql_mode), syncQuorum(syncQuorum), queryMessages(queryMessages), mergeThreshold(mergeThreshold), syncMessages(syncMessages), resultQuorum(resultQuorum), retryLimit(retryLimit), snapshotPrepared_k(snapshotPrepared_k),
         eagerExec(eagerExec_), eagerPointExec(eagerPointExec), eagerPlusSnapshot((eagerExec_ && eagerPlusSnapshot_)), simulateFailEagerPlusSnapshot(simulateFailEagerPlusSnapshot), forceReadFromSnapshot(forceReadFromSnapshot), 
         readPrepared(readPrepared), cacheReadSet(cacheReadSet), optimisticTxID(optimisticTxID), compressOptimisticTxIDs(compressOptimisticTxIDs), mergeActiveAtClient(mergeActiveAtClient), 
         signClientQueries(signClientQueries), signReplicaToReplicaSync(signReplicaToReplicaSync), parallel_queries(parallel_queries), 
-        useSemanticCC((useSemanticCC && sql_mode)), useActiveReadSet(useActiveReadSet), useColVersions(false), monotonicityGrace(monotonicityGrace), non_monotonicityGrace(non_monotonicityGrace) {
+        useSemanticCC((useSemanticCC && sql_mode)), useActiveReadSet(useActiveReadSet), useColVersions(false), monotonicityGrace(monotonicityGrace), non_monotonicityGrace(non_monotonicityGrace),
+        enableProfiling(enableProfiling), profilingReportEvery(profilingReportEvery), profilingSlowQueryThresholdUs(profilingSlowQueryThresholdUs), leftProbeThreshold(leftProbeThreshold) {
             //std::cerr << "eagerPlusSnapshot: " 
         if(sql_mode){
             if(eagerPlusSnapshot) UW_ASSERT(eagerExec); 
@@ -835,6 +859,11 @@ typedef struct Parameters {
   const uint32_t rtsMode;
 
   const QueryParameters query_params;
+  const bool use_sharded_db;
+  const bool direct_send_to_replica;
+  const bool ignore_subquery_confirmation;
+  const bool use_client_shard_data;
+  const bool use_common_coordinator;
 
   Parameters(bool signedMessages, bool validateProofs, bool hashDigest, bool _verifyDeps,
     int signatureBatchSize, int64_t maxDepDepth, uint64_t readDepSize,
@@ -851,7 +880,12 @@ typedef struct Parameters {
     bool replicaGossip,
     bool signClientProposals,
     uint32_t rtsMode,
-    QueryParameters query_params) :
+    QueryParameters query_params,
+    bool use_sharded_db,
+    bool direct_send_to_replica,
+    bool ignore_subquery_confirmation,
+    bool use_client_shard_data,
+    bool use_common_coordinator) :
     signedMessages(signedMessages), validateProofs(validateProofs),
     hashDigest(hashDigest), verifyDeps(false), signatureBatchSize(signatureBatchSize),
     maxDepDepth(maxDepDepth), readDepSize(readDepSize),
@@ -871,9 +905,16 @@ typedef struct Parameters {
     replicaGossip(replicaGossip),
     signClientProposals(signClientProposals),
     rtsMode(rtsMode),
-    query_params(query_params) { 
+    query_params(query_params),
+    use_sharded_db(use_sharded_db),
+    direct_send_to_replica(direct_send_to_replica),
+    ignore_subquery_confirmation(ignore_subquery_confirmation),
+    use_client_shard_data(use_client_shard_data),
+    use_common_coordinator(use_common_coordinator) { 
         UW_ASSERT(!(mainThreadDispatching && dispatchMessageReceive)); //They should not be true at the same time.
-
+        if(ignore_subquery_confirmation || use_client_shard_data) {
+            UW_ASSERT(direct_send_to_replica); // ignore subquery confirmation or use client shard data should imply direct send is true
+        }
         UW_ASSERT(!verifyDeps);
         if(_verifyDeps){
             Warning("VerifyDeps Parameter is deprecated in Pequinstore -- automatically setting to false. Always doing serverside local verification");

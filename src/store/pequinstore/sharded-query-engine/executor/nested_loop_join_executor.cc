@@ -23,7 +23,7 @@ void NestedLoopJoinExecutor::Execute(
         if (JoinPredicateUtil::Evaluate(ld.row_ptr, rd.row_ptr,
                                         left_schema, right_schema,
                                         left_table, right_table, predicate)) {
-          join_tuples.emplace_back(ld.primary_key, rd.primary_key);
+          join_tuples.emplace_back(ld.primary_key, rd.primary_key, ld.row_holder, rd.row_holder);
         }
       }
     }
@@ -35,13 +35,15 @@ void NestedLoopJoinExecutor::Execute(
                                         left_schema, right_schema,
                                         left_table, right_table, predicate)) {
           matched = true;
-          join_tuples.emplace_back(ld.primary_key, rd.primary_key);
+          join_tuples.emplace_back(ld.primary_key, rd.primary_key, ld.row_holder, rd.row_holder);
         }
       }
       if (!matched) {
         JoinTuple t;
         t.primary_keys.push_back(ld.primary_key);
+        t.rows.push_back(ld.row_holder);
         t.primary_keys.push_back("");
+        t.rows.push_back(nullptr);
         join_tuples.push_back(std::move(t));
       }
     }
@@ -53,7 +55,7 @@ void NestedLoopJoinExecutor::Execute(
                                         left_schema, right_schema,
                                         left_table, right_table, predicate)) {
           matched_right.insert(rd.primary_key);
-          join_tuples.emplace_back(ld.primary_key, rd.primary_key);
+          join_tuples.emplace_back(ld.primary_key, rd.primary_key, ld.row_holder, rd.row_holder);
         }
       }
     }
@@ -61,7 +63,9 @@ void NestedLoopJoinExecutor::Execute(
       if (matched_right.find(rd.primary_key) == matched_right.end()) {
         JoinTuple t;
         t.primary_keys.push_back("");
+        t.rows.push_back(nullptr);
         t.primary_keys.push_back(rd.primary_key);
+        t.rows.push_back(rd.row_holder);
         join_tuples.push_back(std::move(t));
       }
     }
@@ -76,13 +80,15 @@ void NestedLoopJoinExecutor::Execute(
           found = true;
           matched_left.insert(ld.primary_key);
           matched_right.insert(rd.primary_key);
-          join_tuples.emplace_back(ld.primary_key, rd.primary_key);
+          join_tuples.emplace_back(ld.primary_key, rd.primary_key, ld.row_holder, rd.row_holder);
         }
       }
       if (!found) {
         JoinTuple t;
         t.primary_keys.push_back(ld.primary_key);
+        t.rows.push_back(ld.row_holder);
         t.primary_keys.push_back("");
+        t.rows.push_back(nullptr);
         join_tuples.push_back(std::move(t));
       }
     }
@@ -90,7 +96,9 @@ void NestedLoopJoinExecutor::Execute(
       if (matched_right.find(rd.primary_key) == matched_right.end()) {
         JoinTuple t;
         t.primary_keys.push_back("");
+        t.rows.push_back(nullptr);
         t.primary_keys.push_back(rd.primary_key);
+        t.rows.push_back(rd.row_holder);
         join_tuples.push_back(std::move(t));
       }
     }

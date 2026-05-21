@@ -7,6 +7,7 @@
 #include "../type/value_factory.h"
 #include "../../../common/table_kv_encoder.h"
 #include <iostream>
+#include <algorithm>
 
 namespace sharddb {
 namespace executor {
@@ -57,6 +58,8 @@ bool SeqScanExecutor::AddMatchingRow(
     read_set_mgr->AddToReadSet(std::move(encoded), row_time);
     if (!row->IsCommitted() && !row->GetTxnDigest().empty()) {
       read_set_mgr->AddToDepSet(row->GetTxnDigest(), row_time);
+    } else if(!row->IsCommitted()) {
+      Panic("row is not committed & no txn digest");
     }
   }
   return true;
@@ -66,7 +69,7 @@ ExecutionResult SeqScanExecutor::Execute(const QueryContext& context) {
   if (!plan_ || !catalog_) {
     return ExecutionResult::Error(Status::ExecutionError("Invalid plan or catalog"));
   }
-  Debug("Executing seq scan plan");
+  Debug("Executing seq scan plan for query %s", context.getQueryStr().c_str());
 
   // Check if we have child plans (e.g., from a JOIN)
   const auto& children = plan_->GetChildren();
@@ -180,6 +183,17 @@ ExecutionResult SeqScanExecutor::Execute(const QueryContext& context) {
       return num_prepared_iters >= snapshot_prepared_k;
     });
 
+    std::sort(matching_rows.begin(), matching_rows.end(),
+      [&pk_columns](const std::shared_ptr<const storage::Row>& a, const std::shared_ptr<const storage::Row>& b) {
+        for (uint32_t col : pk_columns) {
+          auto val_a = a->GetValue(col);
+          auto val_b = b->GetValue(col);
+          if (val_a.CompareLessThan(val_b) == sharddb::CmpBool::CmpTrue) return true;
+          if (val_b.CompareLessThan(val_a) == sharddb::CmpBool::CmpTrue) return false;
+        }
+        return false;
+      });
+
     auto result = ExecutionResult::SelectSuccessFromRows(
         std::move(matching_rows), std::move(column_names), schema);
     if (context.CollectSnapshotSources()) {
@@ -221,6 +235,17 @@ ExecutionResult SeqScanExecutor::Execute(const QueryContext& context) {
       return true;  // done — first visible version
     });
 
+    std::sort(matching_rows.begin(), matching_rows.end(),
+      [&pk_columns](const std::shared_ptr<const storage::Row>& a, const std::shared_ptr<const storage::Row>& b) {
+        for (uint32_t col : pk_columns) {
+          auto val_a = a->GetValue(col);
+          auto val_b = b->GetValue(col);
+          if (val_a.CompareLessThan(val_b) == sharddb::CmpBool::CmpTrue) return true;
+          if (val_b.CompareLessThan(val_a) == sharddb::CmpBool::CmpTrue) return false;
+        }
+        return false;
+      });
+
     auto result = ExecutionResult::SelectSuccessFromRows(
         std::move(matching_rows), std::move(column_names), schema);
     if (context.CollectSnapshotSources()) {
@@ -254,12 +279,25 @@ ExecutionResult SeqScanExecutor::Execute(const QueryContext& context) {
       read_set_mgr->AddToReadSet(std::move(encoded), row_time);
       if (!row->IsCommitted() && !row->GetTxnDigest().empty()) {
         read_set_mgr->AddToDepSet(row->GetTxnDigest(), row_time);
+      } else if(!row->IsCommitted()) {
+        Panic("row is not committed & no txn digest");
       }
     }
 
     matching_rows.push_back(std::move(row));
   }, include_purged);
   
+  std::sort(matching_rows.begin(), matching_rows.end(),
+    [&pk_columns](const std::shared_ptr<const storage::Row>& a, const std::shared_ptr<const storage::Row>& b) {
+      for (uint32_t col : pk_columns) {
+        auto val_a = a->GetValue(col);
+        auto val_b = b->GetValue(col);
+        if (val_a.CompareLessThan(val_b) == sharddb::CmpBool::CmpTrue) return true;
+        if (val_b.CompareLessThan(val_a) == sharddb::CmpBool::CmpTrue) return false;
+      }
+      return false;
+    });
+
   auto result = ExecutionResult::SelectSuccessFromRows(
       std::move(matching_rows), std::move(column_names), schema);
   if (context.CollectSnapshotSources()) {

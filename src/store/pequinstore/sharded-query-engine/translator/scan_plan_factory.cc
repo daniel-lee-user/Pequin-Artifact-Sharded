@@ -45,6 +45,42 @@ std::string NormalizeColumnName(std::string name) {
   return name;
 }
 
+bool HasSuffix(const std::string& s, const std::string& suffix) {
+  return s.size() >= suffix.size() &&
+         s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0;
+}
+
+void LinkGraphNodes(
+    std::unordered_map<std::string, std::unordered_set<std::string>>& graph,
+    const std::string& a,
+    const std::string& b) {
+  if (a.empty() || b.empty() || a == b) return;
+  graph[a].insert(b);
+  graph[b].insert(a);
+}
+
+void AddIdentifierAliasEdges(
+    std::unordered_map<std::string, std::unordered_set<std::string>>& graph,
+    const std::string& table,
+    const std::string& col) {
+  if (col.empty()) return;
+
+  const std::string qualified = MakeKey(table, col);
+  const std::string unqualified = col;
+  LinkGraphNodes(graph, qualified, unqualified);
+
+  // Treat *_id_str and *_id as equivalent identifiers for transitive routing
+  // (e.g., ff_c_id_str = 67932 AND ff_c_id = c_id => c_id = 67932).
+  if (HasSuffix(unqualified, "_id_str")) {
+    const std::string base = unqualified.substr(0, unqualified.size() - 4);  // drop "_str"
+    const std::string base_qualified = MakeKey(table, base);
+    LinkGraphNodes(graph, unqualified, base);
+    LinkGraphNodes(graph, qualified, base_qualified);
+    LinkGraphNodes(graph, qualified, base);
+    LinkGraphNodes(graph, unqualified, base_qualified);
+  }
+}
+
 bool IsStricterLower(const type::Value& candidate, bool candidate_inclusive,
                     const type::Value& current, bool current_inclusive) {
   if (candidate.CompareGreaterThan(current) == CmpBool::CmpTrue) return true;
@@ -210,11 +246,7 @@ std::unique_ptr<planner::PredicateExpression> DeriveTransitivePredicateForTable(
       std::string key = MakeKey(cmp->GetTableName(), cmp->GetColumnName());
       AddComparisonConstraint(bounds[key], cmp->GetType(), cmp->GetValue());
 
-      if (!cmp->GetTableName().empty()) {
-        std::string unqual = cmp->GetColumnName();
-        graph[key].insert(unqual);
-        graph[unqual].insert(key);
-      }
+      AddIdentifierAliasEdges(graph, cmp->GetTableName(), cmp->GetColumnName());
       continue;
     }
 
@@ -222,17 +254,10 @@ std::unique_ptr<planner::PredicateExpression> DeriveTransitivePredicateForTable(
       if (colcmp->GetType() != planner::PredicateExprType::COMPARE_EQUAL) continue;
       std::string left_key = MakeKey(colcmp->GetLeftTable(), colcmp->GetLeftColumn());
       std::string right_key = MakeKey(colcmp->GetRightTable(), colcmp->GetRightColumn());
-      graph[left_key].insert(right_key);
-      graph[right_key].insert(left_key);
+      LinkGraphNodes(graph, left_key, right_key);
 
-      if (!colcmp->GetLeftTable().empty()) {
-        graph[left_key].insert(colcmp->GetLeftColumn());
-        graph[colcmp->GetLeftColumn()].insert(left_key);
-      }
-      if (!colcmp->GetRightTable().empty()) {
-        graph[right_key].insert(colcmp->GetRightColumn());
-        graph[colcmp->GetRightColumn()].insert(right_key);
-      }
+      AddIdentifierAliasEdges(graph, colcmp->GetLeftTable(), colcmp->GetLeftColumn());
+      AddIdentifierAliasEdges(graph, colcmp->GetRightTable(), colcmp->GetRightColumn());
       continue;
     }
   }

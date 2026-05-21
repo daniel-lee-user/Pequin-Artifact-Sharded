@@ -24,9 +24,10 @@ class Row {
         force_materialized_(force_mat),
         values_(std::make_unique<type::Value[]>(num_cols_)) {}
 
-  Row(std::vector<type::Value> values, bool committed = true, 
+  Row(std::vector<type::Value> values, const Timestamp& ts, bool committed = true, 
       bool deleted = false, bool is_purged = false, const std::string& txn_digest = "", bool force_mat = false)
       : num_cols_(values.size()),
+        version_ts_(ts),
         deleted_(deleted),
         committed_(committed),
         purged_(is_purged),

@@ -42,10 +42,11 @@ class Catalog {
       // Auto-create a primary key index so the query planner can route
       // equality predicates on PK columns to IndexScan (which uses the fast
       // direct hash-map lookup path).
-      if (!primary_key_cols.empty()) {
+      const bool is_coord_tmp_table = name.rfind("coord_tmp_", 0) == 0;
+      if (!primary_key_cols.empty() && !is_coord_tmp_table) {
         VersionId genesis(0, 0);
         entry->CreateIndex(name + "_pk", primary_key_cols, genesis);
-        Warning("Creating pk index %s on table %s", (name + "_pk").c_str(), name.c_str());
+        Debug("Creating pk index %s on table %s", (name + "_pk").c_str(), name.c_str());
 
         // For composite PKs, also create multiple indices on the trailing key columns
         // (everything after the first PK column).  This lets queries that

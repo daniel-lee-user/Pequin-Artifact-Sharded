@@ -31,9 +31,11 @@
 #include <set>
 #include <string>
 #include <random>
+#include <limits>
 #include <vector>
 #include <map>
 #include <string_view>
+#include <memory>
 #include <google/protobuf/message.h>
 
 #include "lib/message.h"
@@ -44,7 +46,10 @@ enum partitioner_t {
   WAREHOUSE_DIST_ITEMS,
   WAREHOUSE,
   RW_SQL,
+  SEATS_SQL,
 };
+
+static constexpr uint64_t kAllShardsPartition = std::numeric_limits<uint64_t>::max();
 
 class Partitioner {
  public:
@@ -57,7 +62,24 @@ class Partitioner {
 
   virtual uint64_t operator()(const std::string &table_name, const google::protobuf::RepeatedPtrField<std::string> &col_values, uint64_t numShards, int group, const std::vector<int> &txnGroups) = 0;
   
+  virtual bool is_replicated_table(const std::string &table_name) { return false; }
 };
+
+// // Client-only query routing helper.
+// // This is intentionally separate from Partitioner because Partitioner is also
+// // used by server ownership/filtering logic.
+// class ClientQueryPartitioner {
+//  public:
+//   virtual ~ClientQueryPartitioner() {}
+
+//   virtual void GetInvolvedGroups(const std::string &table_name,
+//       const std::string &query, uint64_t numShards, uint64_t numGroups,
+//       const std::vector<int> &txnGroups,
+//       std::vector<uint64_t> &involved_groups) const = 0;
+// };
+
+// std::unique_ptr<ClientQueryPartitioner> CreateClientQueryPartitioner(
+//   Partitioner *server_partitioner);
 
 class DefaultPartitioner : public Partitioner {
  public:
@@ -146,6 +168,9 @@ class DefaultSQLPartitioner : public Partitioner {
   inline uint64_t operator()(const std::string &table_name, const google::protobuf::RepeatedPtrField<std::string> &col_values, uint64_t numShards, int group, const std::vector<int> &txnGroups) {
     return 0;
   }
+  inline bool is_replicated_table(const std::string &table_name) {
+    Panic("Default partitioner does not support replicated tables");
+  }
 };
 
 class RWSQLPartitioner : public Partitioner {
@@ -187,6 +212,27 @@ class WarehouseSQLPartitioner : public Partitioner {
 
  private:
   const uint64_t numWarehouses;
+  std::mt19937 &rd;
+};
+
+class SeatsSQLPartitioner : public Partitioner {
+ public:
+  explicit SeatsSQLPartitioner(std::mt19937 &rd) : rd(rd) { }
+  virtual ~SeatsSQLPartitioner() {}
+
+  inline uint64_t operator()(const std::string &key, uint64_t nshards,
+    int group, const std::vector<int> &txnGroups) {Panic("Invoking KV partitioner in SQL-mode.");}
+
+  virtual uint64_t operator()(const std::string &table_name, const std::string &input, uint64_t numShards,
+      int group, const std::vector<int> &txnGroups, bool is_key = false);
+
+  virtual uint64_t operator()(const std::string &table_name, const google::protobuf::RepeatedPtrField<std::string> &col_values, uint64_t numShards, int group, const std::vector<int> &txnGroups);
+
+  inline bool is_replicated_table(const std::string &table_name) {
+    return table_name == "country" || table_name == "airport" ||
+      table_name == "airport_distance" || table_name == "airline";
+  }
+ private:
   std::mt19937 &rd;
 };
 

@@ -167,7 +167,9 @@ transaction_status_t SQLDeleteReservation::Execute(SyncClient &client) {
     
     //Remove booking from cache
     auto &seats = profile.getSeatsBitSet(f_id);
-    seats[seat-1] = 0;
+    if(seat >= 0 && seat < seats.size()) {
+        seats[seat-1] = 0;
+    }
     //profile.deleteCustomerBooking(c_id, f_id);
 
     //Re-queue reservation

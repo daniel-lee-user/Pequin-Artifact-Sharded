@@ -144,6 +144,18 @@ void ShardClient::ReceiveMessage(const TransportAddress &remote,
     pointResult.ParseFromString(data);
     HandlePointQueryResult(pointResult);
   }
+  else if(type == shardedQueryRequest.GetTypeName()){
+    shardedQueryRequest.ParseFromString(data);
+    HandleShardedQueryRequest(shardedQueryRequest);
+  }
+  else if(type == shardedHashedResult.GetTypeName()){
+    shardedHashedResult.ParseFromString(data);
+    HandleShardedHashedResult(shardedHashedResult);
+  }
+  else if(type == shardedQueryResultData.GetTypeName()){
+    shardedQueryResultData.ParseFromString(data);
+    HandleShardedQueryResultData(shardedQueryResultData);
+  }
   else {
     Panic("Received unexpected message type: %s", type.c_str());
   }

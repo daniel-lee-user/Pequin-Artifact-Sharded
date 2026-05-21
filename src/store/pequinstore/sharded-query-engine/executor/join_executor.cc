@@ -487,6 +487,8 @@ bool ProbeInnerByOuterRows(
       query_read_set_mgr->AddToReadSet(std::move(encoded), row_time);
       if (!row->IsCommitted() && !row->GetTxnDigest().empty()) {
         query_read_set_mgr->AddToDepSet(row->GetTxnDigest(), row_time);
+      } else if(!row->IsCommitted()) {
+        Panic("row is not committed & no txn digest");
       }
     }
 
@@ -683,6 +685,7 @@ ExecutionResult JoinExecutor::Execute(const QueryContext& context) {
         }
         ScanResultMaterializer::Materialize(result, entry, out);
       } else {
+        Panic("Child plan for join is nullptr");
         ScanResultMaterializer::MaterializeFromTable(entry->GetTable(),
             entry->GetSchema(), version_id, include_purged, fallback_filter, out);
       }
@@ -781,11 +784,14 @@ ExecutionResult JoinExecutor::Execute(const QueryContext& context) {
       if (depth == entries.size()) {
         if (EvaluateNWayPredicate(plan_->GetPredicate(), entries, selected)) {
           std::vector<std::string> keys;
+          std::vector<std::shared_ptr<const storage::Row>> rows;
           keys.reserve(selected.size());
+          rows.reserve(selected.size());
           for (const auto *r : selected) {
             keys.push_back(r ? r->primary_key : std::string());
+            rows.push_back(r ? r->row_holder : nullptr);
           }
-          join_tuples.emplace_back(std::move(keys));
+          join_tuples.emplace_back(std::move(keys), std::move(rows));
         }
         return;
       }
@@ -896,6 +902,7 @@ ExecutionResult JoinExecutor::Execute(const QueryContext& context) {
         }
       }
     } else {
+      Panic("Left child plan for join is nullptr");
       ScanResultMaterializer::MaterializeFromTable(
           table_1, schema_1, version_id, include_purged,
           plan_->GetLeftFilterPredicate(), left_rows);
@@ -915,6 +922,7 @@ ExecutionResult JoinExecutor::Execute(const QueryContext& context) {
         }
       }
     } else {
+      Panic("Right child plan for join is nullptr");
       ScanResultMaterializer::MaterializeFromTable(
           table_2, schema_2, version_id, include_purged,
           plan_->GetRightFilterPredicate(), right_rows);
@@ -1141,9 +1149,14 @@ ExecutionResult JoinExecutor::Execute(const QueryContext& context) {
       Debug("Running join executor legacy");
       std::shared_ptr<const storage::Row> lr;
       std::shared_ptr<const storage::Row> rr;
-      if (tuple.primary_keys.size() >= 1 && !tuple.primary_keys[0].empty())
+      if (tuple.rows.size() > 0 && tuple.rows[0])
+        lr = tuple.rows[0];
+      else if (tuple.primary_keys.size() >= 1 && !tuple.primary_keys[0].empty())
         lr = table_1->LookupByKey(tuple.primary_keys[0], version_id, include_purged);
-      if (tuple.primary_keys.size() >= 2 && !tuple.primary_keys[1].empty())
+        
+      if (tuple.rows.size() > 1 && tuple.rows[1])
+        rr = tuple.rows[1];
+      else if (tuple.primary_keys.size() >= 2 && !tuple.primary_keys[1].empty())
         rr = table_2->LookupByKey(tuple.primary_keys[1], version_id, include_purged);
       if ((lr || rr) &&
           JoinPredicateUtil::Evaluate(lr.get(), rr.get(), schema_1, schema_2,

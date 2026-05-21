@@ -32,8 +32,11 @@
 #include <iostream>
 #include <sstream>
 #include <cstdint>  
+#include <cctype>
 #include <regex>
 #include <string_view>
+#include <unordered_map>
+#include <unordered_set>
 #include <fmt/core.h>
 #include <fmt/ranges.h>
 
@@ -42,6 +45,250 @@
 namespace pequinstore {
 
 using namespace std;
+
+namespace {
+
+inline std::string_view TrimAscii(std::string_view s) {
+    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front()))) {
+        s.remove_prefix(1);
+    }
+    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) {
+        s.remove_suffix(1);
+    }
+    return s;
+}
+
+inline bool StartsWith(std::string_view s, std::string_view prefix) {
+    return s.size() >= prefix.size() && s.substr(0, prefix.size()) == prefix;
+}
+
+inline std::string ToLowerCopy(std::string s) {
+    for (char &c : s) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    return s;
+}
+
+inline bool IsIdentifierToken(std::string_view token) {
+    token = TrimAscii(token);
+    if (token.empty()) return false;
+    if (token.front() == '\'' || token.front() == '"') return false;
+    for (char c : token) {
+        if (!(std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '.')) {
+            return false;
+        }
+    }
+    return true;
+}
+
+inline bool IsLiteralToken(std::string_view token) {
+    token = TrimAscii(token);
+    if (token.empty()) return false;
+    if ((token.front() == '\'' && token.back() == '\'') ||
+        (token.front() == '"' && token.back() == '"')) {
+        return token.size() >= 2;
+    }
+    for (char c : token) {
+        if (!std::isdigit(static_cast<unsigned char>(c))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+inline std::string NormalizeIdentifierKey(std::string token) {
+    token = static_cast<std::string>(TrimAscii(token));
+    return ToLowerCopy(token);
+}
+
+std::vector<std::string> SplitByAnd(const std::string &where_clause) {
+    std::vector<std::string> out;
+    if (where_clause.empty()) return out;
+
+    const std::string lower = ToLowerCopy(where_clause);
+    size_t start = 0;
+    while (start < where_clause.size()) {
+        size_t pos = lower.find(" and ", start);
+        if (pos == std::string::npos) {
+            std::string tail = static_cast<std::string>(TrimAscii(std::string_view(where_clause).substr(start)));
+            if (!tail.empty()) out.push_back(std::move(tail));
+            break;
+        }
+        std::string term = static_cast<std::string>(TrimAscii(std::string_view(where_clause).substr(start, pos - start)));
+        if (!term.empty()) out.push_back(std::move(term));
+        start = pos + 5;
+    }
+    return out;
+}
+
+bool ParseSimpleEquality(const std::string &cond, std::string &lhs, std::string &rhs) {
+    size_t eq_pos = cond.find('=');
+    if (eq_pos == std::string::npos) return false;
+    if (cond.find('=', eq_pos + 1) != std::string::npos) return false;
+
+    lhs = static_cast<std::string>(TrimAscii(std::string_view(cond).substr(0, eq_pos)));
+    rhs = static_cast<std::string>(TrimAscii(std::string_view(cond).substr(eq_pos + 1)));
+    return !lhs.empty() && !rhs.empty();
+}
+
+std::vector<std::string> DeriveTransitiveEqualities(const std::string &where_clause) {
+    std::vector<std::string> derived;
+    auto conjuncts = SplitByAnd(where_clause);
+    if (conjuncts.empty()) {
+        return derived;
+    }
+
+    std::unordered_map<std::string, std::unordered_set<std::string>> graph;
+    std::unordered_map<std::string, std::string> display_ident;
+    std::unordered_map<std::string, std::string> direct_ident_to_literal;
+    std::unordered_set<std::string> existing_signatures;
+
+    auto add_existing_signature = [&](const std::string &ident, const std::string &literal) {
+        std::string sig = NormalizeIdentifierKey(ident) + "=" + ToLowerCopy(static_cast<std::string>(TrimAscii(literal)));
+        existing_signatures.insert(std::move(sig));
+    };
+
+    auto link_nodes = [&](const std::string &a, const std::string &b) {
+        if (a.empty() || b.empty() || a == b) return;
+        graph[a].insert(b);
+        graph[b].insert(a);
+    };
+
+    auto add_identifier_aliases = [&](const std::string &raw_ident) {
+        const std::string key = NormalizeIdentifierKey(raw_ident);
+        if (key.empty()) return;
+
+        size_t dot = key.rfind('.');
+        const std::string unqual = (dot != std::string::npos && dot + 1 < key.size())
+            ? key.substr(dot + 1)
+            : key;
+
+        // Link qualified and unqualified forms (customer.c_id <-> c_id).
+        link_nodes(key, unqual);
+
+        auto add_id_str_variant_links = [&](const std::string &node) {
+            static const std::string suffix = "_id_str";
+            if (node.size() <= suffix.size()) return;
+            if (node.compare(node.size() - suffix.size(), suffix.size(), suffix) != 0) return;
+
+            std::string base = node.substr(0, node.size() - 4);  // drop "_str"
+            link_nodes(node, base);
+        };
+
+        // Link ff_c_id_str <-> ff_c_id, and qualified equivalent forms.
+        add_id_str_variant_links(key);
+        add_id_str_variant_links(unqual);
+
+        if (dot != std::string::npos && dot + 1 < key.size()) {
+            const std::string qualifier = key.substr(0, dot + 1);
+            static const std::string suffix = "_id_str";
+            if (unqual.size() > suffix.size() &&
+                unqual.compare(unqual.size() - suffix.size(), suffix.size(), suffix) == 0) {
+                std::string qualified_base = qualifier + unqual.substr(0, unqual.size() - 4);
+                link_nodes(key, qualified_base);
+            }
+        }
+    };
+
+    for (const auto &cond : conjuncts) {
+        std::string lhs;
+        std::string rhs;
+        if (!ParseSimpleEquality(cond, lhs, rhs)) {
+            continue;
+        }
+
+        const bool lhs_ident = IsIdentifierToken(lhs);
+        const bool rhs_ident = IsIdentifierToken(rhs);
+        const bool lhs_lit = IsLiteralToken(lhs);
+        const bool rhs_lit = IsLiteralToken(rhs);
+
+        if (lhs_ident) {
+            std::string key = NormalizeIdentifierKey(lhs);
+            if (display_ident.find(key) == display_ident.end()) display_ident[key] = lhs;
+            add_identifier_aliases(lhs);
+        }
+        if (rhs_ident) {
+            std::string key = NormalizeIdentifierKey(rhs);
+            if (display_ident.find(key) == display_ident.end()) display_ident[key] = rhs;
+            add_identifier_aliases(rhs);
+        }
+
+        if (lhs_ident && rhs_ident) {
+            std::string lk = NormalizeIdentifierKey(lhs);
+            std::string rk = NormalizeIdentifierKey(rhs);
+            graph[lk].insert(rk);
+            graph[rk].insert(lk);
+            continue;
+        }
+
+        if (lhs_ident && rhs_lit) {
+            std::string lk = NormalizeIdentifierKey(lhs);
+            direct_ident_to_literal[lk] = rhs;
+            add_existing_signature(lhs, rhs);
+            continue;
+        }
+
+        if (rhs_ident && lhs_lit) {
+            std::string rk = NormalizeIdentifierKey(rhs);
+            direct_ident_to_literal[rk] = lhs;
+            add_existing_signature(rhs, lhs);
+            continue;
+        }
+    }
+
+    std::unordered_set<std::string> visited;
+    for (const auto &entry : display_ident) {
+        const std::string &root = entry.first;
+        if (visited.count(root)) continue;
+
+        std::vector<std::string> component;
+        std::vector<std::string> stack{root};
+        visited.insert(root);
+
+        while (!stack.empty()) {
+            std::string cur = std::move(stack.back());
+            stack.pop_back();
+            component.push_back(cur);
+
+            auto g_it = graph.find(cur);
+            if (g_it == graph.end()) continue;
+            for (const auto &nxt : g_it->second) {
+                if (!visited.insert(nxt).second) continue;
+                stack.push_back(nxt);
+            }
+        }
+
+        std::string propagated_literal;
+        bool has_literal = false;
+        bool conflict = false;
+        for (const auto &ident_key : component) {
+            auto lit_it = direct_ident_to_literal.find(ident_key);
+            if (lit_it == direct_ident_to_literal.end()) continue;
+            std::string lit_norm = ToLowerCopy(static_cast<std::string>(TrimAscii(lit_it->second)));
+            if (!has_literal) {
+                propagated_literal = lit_it->second;
+                has_literal = true;
+            } else if (ToLowerCopy(static_cast<std::string>(TrimAscii(propagated_literal))) != lit_norm) {
+                conflict = true;
+                break;
+            }
+        }
+        if (!has_literal || conflict) continue;
+
+        for (const auto &ident_key : component) {
+            auto disp_it = display_ident.find(ident_key);
+            if (disp_it == display_ident.end()) continue;
+            const std::string sig = ident_key + "=" + ToLowerCopy(static_cast<std::string>(TrimAscii(propagated_literal)));
+            if (existing_signatures.count(sig)) continue;
+            derived.push_back(disp_it->second + " = " + propagated_literal);
+            existing_signatures.insert(sig);
+        }
+    }
+
+    return derived;
+}
+
+}
 
 
 //Note on Value quoting:
@@ -150,6 +397,25 @@ void SQLTransformer::RegisterTables(std::string &table_registry){ //TODO: This t
 bool SQLTransformer::InterpretQueryRange(const std::string &_query, std::string &table_name, std::vector<std::string> &p_col_values, bool relax){
     //Using Syntax from: https://www.postgresqltutorial.com/postgresql-tutorial/postgresql-select/
 
+    table_name.clear();
+    p_col_values.clear();
+
+    std::vector<ParsedFromTable> from_tables;
+    bool has_explicit_join = false;
+    size_t where_pos_abs = std::string::npos;
+    if (!ParseFromTables(_query, from_tables, has_explicit_join, where_pos_abs)) {
+        return false;
+    }
+    if (!from_tables.empty()) {
+        // Keep one canonical table name around for partitioner/table-version routing.
+        table_name = from_tables.front().table_name;
+    }
+
+    // Any explicit or implicit join is treated as a range query for point-read detection.
+    if (has_explicit_join || from_tables.size() > 1) {
+        return false;
+    }
+
     std::string_view query_statement(_query);
     //Parse Table name.
     size_t from_pos = query_statement.find(from_hook);
@@ -157,20 +423,13 @@ bool SQLTransformer::InterpretQueryRange(const std::string &_query, std::string 
     
     query_statement.remove_prefix(from_pos + from_hook.length());
 
-    //If query contains a JOIN statement --> Cannot be point read.
-    if(size_t join_pos = query_statement.find(join_hook); join_pos != std::string::npos) return false; 
-    
     size_t where_pos = query_statement.find(where_hook);
 
     //Parse where cond (if none, then it's automatically a range)
     if(where_pos == std::string::npos) return false;
-    
-    table_name = std::move(static_cast<std::string>(query_statement.substr(0, where_pos)));
-    //If query tries to read from multiple tables --> Cannot be point read. It is an implicit join. E.g. "Select * FROM table1, table2 WHERE"
-    if(size_t pos = table_name.find(","); pos != std::string::npos){
-        //TODO: Automatically add reflexive conditions.
-        return false;
-    } 
+
+    // One-table query: keep legacy extraction behavior, but trim whitespace.
+    table_name = static_cast<std::string>(TrimAscii(query_statement.substr(0, where_pos)));
    
     std::string_view cond_statement = query_statement.substr(where_pos + where_hook.length()); // I.e. everything after WHERE
 
@@ -181,6 +440,228 @@ bool SQLTransformer::InterpretQueryRange(const std::string &_query, std::string 
     //std::cerr << "checking col conds: " << cond_statement << std::endl;
     return CheckColConditions(cond_statement, table_name, p_col_values, relax); //TODO: Enable Relax
     //true == point, false == range read --> use table_name + p_col_value to do a point read.
+}
+
+bool SQLTransformer::ParseFromTables(const std::string &_query,
+    std::vector<ParsedFromTable> &tables,
+    bool &has_explicit_join,
+    size_t &where_pos) const {
+    tables.clear();
+    has_explicit_join = false;
+    where_pos = std::string::npos;
+
+    size_t from_pos = _query.find(from_hook);
+    if (from_pos == std::string::npos) {
+        return false;
+    }
+
+    size_t from_begin = from_pos + from_hook.length();
+    where_pos = _query.find(where_hook, from_begin);
+
+    size_t from_end = _query.size();
+    if (where_pos != std::string::npos) {
+        from_end = where_pos;
+    } else {
+        size_t order_pos = _query.find(order_hook, from_begin);
+        if (order_pos != std::string::npos) from_end = std::min(from_end, order_pos);
+        size_t group_pos = _query.find(group_hook, from_begin);
+        if (group_pos != std::string::npos) from_end = std::min(from_end, group_pos);
+        size_t limit_pos = _query.find(limit_hook, from_begin);
+        if (limit_pos != std::string::npos) from_end = std::min(from_end, limit_pos);
+    }
+
+    std::string_view from_clause = TrimAscii(std::string_view(_query).substr(from_begin, from_end - from_begin));
+    if (from_clause.empty()) {
+        return false;
+    }
+
+    auto is_reserved_alias = [](const std::string &token) {
+        if (token.empty()) return true;
+        std::string upper = token;
+        for (char &c : upper) {
+            c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+        }
+        return upper == "ON" || upper == "JOIN" || upper == "INNER" ||
+               upper == "LEFT" || upper == "RIGHT" || upper == "FULL" ||
+               upper == "CROSS" || upper == "WHERE" || upper == "GROUP" ||
+               upper == "ORDER" || upper == "LIMIT";
+    };
+
+    auto add_parsed_term = [&](std::string_view term) {
+        term = TrimAscii(term);
+        if (term.empty()) {
+            return;
+        }
+
+        size_t sp = term.find(' ');
+        std::string table;
+        std::string alias;
+        if (sp == std::string::npos) {
+            table = static_cast<std::string>(term);
+            alias = table;
+        } else {
+            std::string_view tbl = TrimAscii(term.substr(0, sp));
+            std::string_view rest = TrimAscii(term.substr(sp + 1));
+            table = static_cast<std::string>(tbl);
+            alias = table;
+            if (!rest.empty()) {
+                if (StartsWith(rest, "AS ")) {
+                    rest.remove_prefix(3);
+                    rest = TrimAscii(rest);
+                }
+                if (!rest.empty()) {
+                    size_t next_sp = rest.find(' ');
+                    std::string candidate_alias = static_cast<std::string>(
+                        next_sp == std::string_view::npos ? rest : rest.substr(0, next_sp));
+                    if (!is_reserved_alias(candidate_alias)) {
+                        alias = std::move(candidate_alias);
+                    }
+                }
+            }
+        }
+
+        if (!table.empty()) {
+            tables.push_back({std::move(table), std::move(alias)});
+        }
+    };
+
+    // Explicit JOIN path.
+    if (from_clause.find(join_hook) != std::string::npos) {
+        has_explicit_join = true;
+
+        const std::string from_clause_str(from_clause);
+
+        // First table term before first JOIN keyword.
+        std::regex first_term_regex(R"(^\s*([^\s,()]+(?:\s+(?:AS\s+)?[^\s,()]+)?))",
+                                    std::regex_constants::icase);
+        std::smatch first_match;
+        if (std::regex_search(from_clause_str, first_match, first_term_regex) && first_match.size() >= 2) {
+            add_parsed_term(first_match[1].str());
+        }
+
+        // All right-hand JOIN table terms.
+        std::regex join_term_regex(R"(\bJOIN\s+([^\s,()]+(?:\s+(?:AS\s+)?[^\s,()]+)?))",
+                                   std::regex_constants::icase);
+        for (std::sregex_iterator it(from_clause_str.begin(), from_clause_str.end(), join_term_regex), end;
+             it != end; ++it) {
+            if ((*it).size() >= 2) {
+                add_parsed_term((*it)[1].str());
+            }
+        }
+
+        return true;
+    }
+
+    // Implicit join path: split by commas in FROM clause.
+    while (!from_clause.empty()) {
+        size_t comma_pos = from_clause.find(',');
+        std::string_view term = (comma_pos == std::string::npos)
+            ? from_clause
+            : from_clause.substr(0, comma_pos);
+        add_parsed_term(term);
+
+        if (comma_pos == std::string::npos) {
+            break;
+        }
+        from_clause.remove_prefix(comma_pos + 1);
+    }
+
+    return !tables.empty();
+}
+
+bool SQLTransformer::GetQueryTables(const std::string &_query,
+    std::vector<std::string> &table_names) const {
+    table_names.clear();
+
+    std::vector<ParsedFromTable> parsed_tables;
+    bool has_explicit_join = false;
+    size_t where_pos = std::string::npos;
+    if (!ParseFromTables(_query, parsed_tables, has_explicit_join, where_pos)) {
+        return false;
+    }
+
+    std::unordered_set<std::string> seen;
+    for (const auto &entry : parsed_tables) {
+        if (entry.table_name.empty()) {
+            continue;
+        }
+        if (seen.insert(entry.table_name).second) {
+            table_names.push_back(entry.table_name);
+        }
+    }
+    return !table_names.empty();
+}
+
+std::string SQLTransformer::NormalizeReadQuery(const std::string &_query) const {
+    std::vector<ParsedFromTable> tables;
+    bool has_explicit_join = false;
+    size_t where_pos = std::string::npos;
+    if (!ParseFromTables(_query, tables, has_explicit_join, where_pos)) {
+        return _query;
+    }
+    if (has_explicit_join || tables.size() <= 1) {
+        return _query;
+    }
+
+    std::vector<std::string> reflexive_conds;
+    reflexive_conds.reserve(tables.size());
+    for (const auto &tbl : tables) {
+        auto itr = TableRegistry.find(tbl.table_name);
+        if (itr == TableRegistry.end() || itr->second.primary_key_cols_idx.empty()) {
+            continue;
+        }
+        const std::string &pk_col = itr->second.primary_key_cols_idx.front().first;
+        const std::string &qualifier = tbl.alias.empty() ? tbl.table_name : tbl.alias;
+        std::string cond = fmt::format("{}.{} = {}.{}", qualifier, pk_col, qualifier, pk_col);
+        if (_query.find(cond) == std::string::npos) {
+            reflexive_conds.push_back(std::move(cond));
+        }
+    }
+
+    // std::vector<std::string> transitive_conds;
+    // if (where_pos != std::string::npos) {
+    //     size_t where_begin = where_pos + where_hook.length();
+    //     size_t where_end = _query.size();
+    //     size_t order_pos = _query.find(order_hook, where_begin);
+    //     if (order_pos != std::string::npos) where_end = std::min(where_end, order_pos);
+    //     size_t group_pos = _query.find(group_hook, where_begin);
+    //     if (group_pos != std::string::npos) where_end = std::min(where_end, group_pos);
+    //     size_t limit_pos = _query.find(limit_hook, where_begin);
+    //     if (limit_pos != std::string::npos) where_end = std::min(where_end, limit_pos);
+    //     if (where_end > where_begin) {
+    //         std::string where_clause = static_cast<std::string>(
+    //             TrimAscii(std::string_view(_query).substr(where_begin, where_end - where_begin)));
+    //         Warning("where clause is %s", where_clause.c_str());
+    //         transitive_conds = DeriveTransitiveEqualities(where_clause);
+    //     }
+    // }
+
+    if (reflexive_conds.empty()) {
+        return _query;
+    }
+
+    std::string rewritten = _query;
+    bool has_semicolon = !rewritten.empty() && rewritten.back() == ';';
+    if (has_semicolon) {
+        rewritten.pop_back();
+    }
+
+    if (where_pos != std::string::npos) {
+        rewritten += " AND ";
+    } else {
+        rewritten += where_hook;
+    }
+    std::vector<std::string> appended_conds;
+    appended_conds.reserve(reflexive_conds.size());
+    // appended_conds.insert(appended_conds.end(), transitive_conds.begin(), transitive_conds.end());
+    appended_conds.insert(appended_conds.end(), reflexive_conds.begin(), reflexive_conds.end());
+    rewritten += fmt::format("{}", fmt::join(appended_conds, " AND "));
+
+    if (has_semicolon) {
+        rewritten += ";";
+    }
+    Debug("Rewritten query is %s", rewritten.c_str());
+    return rewritten;
 }
 
 void SQLTransformer::TransformWriteStatement(std::string &_write_statement, 

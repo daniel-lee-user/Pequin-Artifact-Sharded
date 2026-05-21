@@ -1,19 +1,20 @@
 #!/bin/bash
 
-F=0
-NUM_GROUPS=1
-CONFIG="0_local_test_outputs/configs/shard-r1.config"
+F=1
+NUM_GROUPS=2
+CONFIG="0_local_test_outputs/configs/shard-r6-g2.config"
 PROTOCOL="pequin"
 STORE=${PROTOCOL}store
 ZIPF=0.0
 NUM_OPS_TX=2
+PARTITIONER="seats_sql"
 NUM_KEYS_IN_DB=1
 KEY_PATH="keys"
 SQL_BENCH="true"
 
-FILE_PATH="0_local_test_outputs/rw-sql/rw-sql.json"
+#FILE_PATH="0_local_test_outputs/rw-sql/rw-sql.json"
 #FILE_PATH="store/benchmark/async/sql/tpcc/sql-tpcc-tables-schema.json"
-#FILE_PATH="store/benchmark/async/sql/seats/sql-seats-tables-schema.json"
+FILE_PATH="store/benchmark/async/sql/seats/sql-seats-tables-schema.json"
 #FILE_PATH="store/benchmark/async/sql/auctionmark/sql-auctionmark-tables-schema.json"
 
 
@@ -46,6 +47,7 @@ for j in `seq 0 $((NUM_GROUPS-1))`; do
 	for i in `seq 0 $((N-1))`; do
 		#echo Starting Replica $(($i+$j*$N))
 		#valgrind --tool=callgrind --instr-atstart=no
-		DEBUG=store/$STORE/ store/server --config_path $CONFIG --group_idx $j --num_groups $NUM_GROUPS --num_shards $NUM_GROUPS --replica_idx $i --protocol $PROTOCOL --num_keys $NUM_KEYS_IN_DB --sql_bench=$SQL_BENCH --data_file_path $FILE_PATH --debug_stats --indicus_key_path $KEY_PATH --optimize_tpool_for_dev_machine &> ./0_local_test_outputs/server$(($i+$j*$N)).out &
+		#gdb -ex=r --args 
+		store/server --config_path $CONFIG --group_idx $j --num_groups $NUM_GROUPS --num_shards $NUM_GROUPS --replica_idx $i --protocol $PROTOCOL --num_keys $NUM_KEYS_IN_DB --sql_bench=$SQL_BENCH --data_file_path $FILE_PATH --debug_stats --indicus_key_path $KEY_PATH --optimize_tpool_for_dev_machine --use_sharded_db=true --pequin_enable_query_profiling=false --partitioner=$PARTITIONER --pequin_direct_send_replica=false --pequin_ignore_subquery_confirmation=false --pequin_query_cache_read_set=false --pequin_use_client_shard_data=false &> ./0_local_test_outputs/server$(($i+$j*$N)).out &
 	done;
 done;

@@ -275,6 +275,7 @@ virtual void Phase2Equivocate_Simulate(uint64_t id, const proto::Transaction &tx
         query_manager(false), success(false),  snapshot_mgr(query_params), pendingPointQuery(reqId), sync_started(false) //,  numSnapshotReplies(0UL),
         { 
           result_freq.clear();
+          // received_from_replica.clear();
         }
     ~PendingQuery() { }
 
@@ -293,7 +294,8 @@ virtual void Phase2Equivocate_Simulate(uint64_t id, const proto::Transaction &tx
     uint64_t reqId; 
     uint64_t client_seq_num;
     uint64_t query_seq_num;
-    const std::string query;
+    proto::Query query_template;
+    std::string query;
     std::string queryDigest;
     TimestampMessage qts;
 
@@ -319,7 +321,7 @@ virtual void Phase2Equivocate_Simulate(uint64_t id, const proto::Transaction &tx
     std::unordered_map<std::string, std::unordered_map<std::string, Result_mgr>> result_freq; //result_hash (read-set) -> (result (serialization) -> freq)
     //TODO: For each read_set -> maintain a list of deps that is updated.
      std::unordered_map<std::string, std::unordered_map<std::string, proto::ReadSet>> result_read_set; // map: result -> read_set_hash -> read set.
-    
+    // std::unordered_map<std::string, std::vector<uint64_t>> received_from_replica;
     bool query_manager;
     result_callback rcb;
     result_timeout_callback rtcb;
@@ -333,6 +335,43 @@ virtual void Phase2Equivocate_Simulate(uint64_t id, const proto::Transaction &tx
 
     std::string *key;
     std::string *table_name;
+
+    uint64_t primary_coord_group = -1;
+  };
+
+  struct PendingShardedQueryRequests {
+    PendingShardedQueryRequests() : forwarded(false) { }
+    ~PendingShardedQueryRequests() { }
+
+    bool forwarded;
+    std::unordered_set<uint64_t> verified_replicas;
+    std::unordered_map<std::string, uint64_t> matching_count;
+    std::unordered_map<std::string, proto::QueryRequest> query_by_key;
+    std::unordered_map<std::string, uint64_t> target_group_by_key;
+  };
+
+  struct PendingShardedHashedResults {
+    PendingShardedHashedResults() : forwarded(false) { }
+    ~PendingShardedHashedResults() { }
+
+    bool forwarded;
+    std::unordered_set<uint64_t> verified_replicas;
+    std::unordered_map<std::string, std::unordered_set<uint64_t>> verified_replicas_by_key;
+    std::unordered_map<std::string, uint64_t> matching_count;
+    std::unordered_map<std::string, std::unordered_set<uint64_t>> matching_replicas_by_key;
+    std::unordered_map<std::string, proto::ShardedHashedResult> result_by_key;
+    std::unordered_map<std::string, uint64_t> target_group_by_key;
+  };
+
+  struct PendingShardedQueryResultData {
+    PendingShardedQueryResultData() : forwarded(false) { }
+    ~PendingShardedQueryResultData() { }
+
+    bool forwarded;
+    std::unordered_set<uint64_t> verified_replicas;
+    std::unordered_map<std::string, uint64_t> matching_count;
+    std::unordered_map<std::string, proto::ShardedQueryResultData> result_by_key;
+    std::unordered_map<std::string, uint64_t> target_group_by_key;
   };
 
 
@@ -563,6 +602,14 @@ virtual void Phase2Equivocate_Simulate(uint64_t id, const proto::Transaction &tx
   void HandleQueryResult(proto::QueryResultReply &queryResult);
   void HandleFailQuery(proto::FailQuery &msg);
   void HandlePointQueryResult(proto::PointQueryResultReply &queryResult);
+  void HandleShardedQueryRequest(proto::ShardedQueryRequest &msg);
+  void HandleShardedHashedResult(proto::ShardedHashedResult &msg);
+  void HandleShardedQueryResultData(proto::ShardedQueryResultData &msg);
+  uint64_t ResolveRootRelayReqId(uint64_t req_id) const;
+  bool IsStaleRelayReqId(uint64_t req_id) const;
+  void MarkRelayReqIdStale(uint64_t req_id, uint64_t query_seq_num);
+  void GarbageCollectRelayBookkeepingForQuery(uint64_t query_seq_num);
+  void TriggerRelaySnapshotFallback(uint64_t req_id, const char *relay_type);
   enum read_t {
     GET,
     POINT
@@ -624,6 +671,15 @@ SQLTransformer *sql_interpreter;
   std::unordered_map<std::string, PendingFB*> pendingFallbacks; //map from txnDigests to their fallback instances.
   std::unordered_set<std::string> pendingRelays;
   std::unordered_map<uint64_t, uint64_t> test_mapping;
+  std::unordered_map<uint64_t, PendingShardedQueryRequests> pendingShardedQueryRequests;
+  std::unordered_map<uint64_t, PendingShardedHashedResults> pendingShardedHashedResults;
+  std::unordered_map<uint64_t, PendingShardedQueryResultData> pendingShardedQueryResultData;
+  std::unordered_set<uint64_t> forwardedShardedQueryRequestReqIds;
+  std::unordered_set<uint64_t> forwardedShardedHashedResultReqIds;
+  std::unordered_set<uint64_t> forwardedShardedQueryResultDataReqIds;
+  std::unordered_set<uint64_t> relaySnapshotFallbackStartedRootReqIds;
+  std::unordered_set<uint64_t> staleRelayReqIds;
+  std::unordered_map<uint64_t, uint64_t> staleRelayReqIdToQuerySeq;
   //keep additional maps for this from txnDigest ->Pending For Fallback instances?
 
   std::unordered_map<uint64_t, uint64_t> query_seq_num_mapping; //map from query_seq_num to reqId
@@ -666,6 +722,9 @@ SQLTransformer *sql_interpreter;
   proto::FailQueryMsg validated_fail;
 
   proto::PointQueryResultReply pointResult;
+  proto::ShardedQueryRequest shardedQueryRequest;
+  proto::ShardedHashedResult shardedHashedResult;
+  proto::ShardedQueryResultData shardedQueryResultData;
 
   proto::SyncClientProposal syncMsg;
 };

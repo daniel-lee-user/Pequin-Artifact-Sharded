@@ -45,6 +45,9 @@
 #include "store/pequinstore/basicverifier.h"
 #include "store/pequinstore/localbatchverifier.h"
 #include "store/pequinstore/sharedbatchverifier.h"
+#include "store/pequinstore/table_store_interface_sharded.h"
+#include "store/pequinstore/querysync-utils.h"
+#include "querysync-utils.h"
 #include "lib/batched_sigs.h"
 #include <valgrind/memcheck.h>
 
@@ -68,6 +71,12 @@ std::string Server::ExecQuery(QueryReadSetMgr &queryReadSetMgr, QueryMetaData *q
     //              EXEC BLACKBOX 
 
     std::string serialized_result;
+    // bool relay_to_coord = !query_md->query_id.empty() &&
+    //     (!query_md->relay_query_id.empty() ||
+    //     (query_md->primary_coordinator_group != static_cast<uint64_t>(groupIdx) &&
+    //     query_md->initial_target_groups.find(static_cast<uint64_t>(groupIdx)) != query_md->initial_target_groups.end()));
+
+
     if(!read_materialized){
         if(eager && params.query_params.eagerPlusSnapshot){ //If eager exec Plus Snapshot => find snapshot as part of ExecRead
 
@@ -112,7 +121,7 @@ std::string Server::ExecQuery(QueryReadSetMgr &queryReadSetMgr, QueryMetaData *q
             }
         }
         Debug("Exec on Materialized Snapshot. Query[%lu:%lu]. Ts[%lu:%lu]. Query cmd: %s", query_md->query_seq_num, query_md->client_id, query_md->ts.getTimestamp(), query_md->ts.getID(), query_md->query_cmd.c_str());
-
+        // shouldn't usually relay to coord?
         serialized_result = table_store->ExecReadQueryOnMaterializedSnapshot(query_md->query_cmd, query_md->ts, queryReadSetMgr, query_md->merged_ss_msg->merged_txns());
         Debug("Finish exec on Materialized Snapshot. Query[%lu:%lu]. Ts[%lu:%lu].", query_md->query_seq_num, query_md->client_id, query_md->ts.getTimestamp(), query_md->ts.getID());
     } 
@@ -255,19 +264,32 @@ std::string Server::ExecQuery(QueryReadSetMgr &queryReadSetMgr, QueryMetaData *q
 void Server::ExecQueryEagerly(queryMetaDataMap::accessor &q, QueryMetaData *query_md, const std::string &queryId){
 
     query_md->executed_query = true;
-
-    Debug("Eagerly Execute Query[%lu:%lu:%lu].", query_md->client_id, query_md->query_seq_num, query_md->retry_version);
-    QueryReadSetMgr queryReadSetMgr(query_md->queryResultReply->mutable_result()->mutable_query_read_set(), groupIdx, query_md->useOptimisticTxId); 
+    if(!query_md->designated_for_reply) {
+        Debug("Eagerly Execute Query[%lu:%lu:%lu].", query_md->client_id, query_md->query_seq_num, query_md->retry_version);
+    }
+    // just add the readset instead of clearing it...
+    proto::ReadSet local_read_set;
+    QueryReadSetMgr queryReadSetMgr(&local_read_set, groupIdx, query_md->useOptimisticTxId); 
 
     std::string result(ExecQuery(queryReadSetMgr, query_md, false, true)); //eager = true
-    
-    Debug("Got result for Query[%lu:%lu:%lu].", query_md->client_id, query_md->query_seq_num, query_md->retry_version);
+    if(!query_md->designated_for_reply) {
+        Debug("Got result for Query[%lu:%lu:%lu].", query_md->client_id, query_md->query_seq_num, query_md->retry_version);
+    }
 
     if(TEST_QUERY) TEST_QUERY_f(result);
    
 
     query_md->has_result = true; 
-
+    bool coordinator_fanout =
+        query_md->primary_coordinator_group == static_cast<uint64_t>(groupIdx) &&
+        query_md->fanout_started;
+    if(coordinator_fanout && query_md->designated_for_reply) {
+        // if this is coordinator and fanout is true, save local result?
+        // should only run for picked local query...
+        query_md->local_fragment_payloads[query_md->this_local_fragment] = result;
+        query_md->pending_local_fragment_ids.erase(query_md->this_local_fragment); // could reuse has_result?
+    }
+    AppendReadSet(query_md->queryResultReply->mutable_result()->mutable_query_read_set(), local_read_set);
     if(query_md->designated_for_reply){
             query_md->queryResultReply->mutable_result()->set_query_result(result);
             //query_md->queryResult->set_query_result(dummy_result); //TODO: replace with real result
@@ -1162,13 +1184,13 @@ bool Server::VerifyClientQuery(proto::QueryRequest &msg, const proto::Query *que
 
     //1. check Query.TS.id = client_id (only signing client should claim this id in timestamp
     if(query->timestamp().id() != msg.signed_query().process_id()){
-        Debug("Client id[%d] does not match Timestamp with id[%d] for txn %s", msg.signed_query().process_id(), query->timestamp().id(), BytesToHex(queryId, 16).c_str());
+        Warning("Client id[%d] does not match Timestamp with id[%d] for txn %s", msg.signed_query().process_id(), query->timestamp().id(), BytesToHex(queryId, 16).c_str());
         return false;
     }
 
     //2. check signature matches txn signed by client (use GetClientID)
     if (!client_verifier->Verify(keyManager->GetPublicKey(keyManager->GetClientKeyId(msg.signed_query().process_id())), msg.signed_query().data(), msg.signed_query().signature())) {
-        Debug("Client signatures invalid for query %s", BytesToHex(queryId, 16).c_str());
+        Warning("Client signatures invalid for query %s", BytesToHex(queryId, 16).c_str());
         return false;
     }
 
@@ -1189,12 +1211,631 @@ bool Server::VerifyClientSyncProposal(proto::SyncClientProposal &msg, const std:
     return true;
 }
 
+std::string Server::ExecMultiShardQuery(QueryMetaData *query_md, proto::QueryResult *result, bool recreate_table) {
+    Debug("Coordinator executing merged cross-shard results for Query[%lu:%lu:%lu]. mode=%s remote_fragment_payloads=%zu",
+        query_md->query_seq_num,
+        query_md->client_id,
+        query_md->retry_version,
+        query_md->fanout_is_decomposed ? "decomposed" : "whole",
+        query_md->remote_fragment_payloads.size());
+    // const uint64_t merge_assemble_start_us = NowMonotonicMicros();
+    // std::vector<std::string> payloads;
+    // payloads.push_back(query_md->local_result_payload);
+    // for (const auto &entry : query_md->remote_result_payloads) {
+    //     payloads.push_back(entry.second);
+    // }
+    // query_md->profile_merge_payload_assemble_us += (NowMonotonicMicros() - merge_assemble_start_us);
+    std::string merged_payload = "";
+    bool merged = false;
+    if (query_md->fanout_is_decomposed && params.use_sharded_db) {
+        const uint64_t begin_premerge = NowMonotonicMicros();
+        auto *sharded_store = dynamic_cast<ShardedTableStore *>(table_store);
+        if (sharded_store != nullptr && !query_md->local_fragment_table_names.empty() && !query_md->forwarded_og_query) {
+            // const uint64_t table_payload_assemble_start_us = NowMonotonicMicros();
+            std::unordered_map<std::string, std::vector<std::string>> table_payloads;
+            std::map<std::string, std::pair<int64_t, int64_t>> table_row_accounting;
+            // Debug("Coordinator merge input payload debug for Query[%lu:%lu:%lu]. local_table=%s %s",
+            //         query_md->query_seq_num,
+            //         query_md->client_id,
+            //         query_md->retry_version,
+            //         query_md->local_fragment_table_names[query_md->this_local_fragment].c_str(),
+            //         SummarizePayloadForWarning(query_md->local_fragment_payloads[query_md->this_local_fragment], 2, 4).c_str());
+            for (const auto &entry : query_md->local_fragment_payloads) {
+                auto it = query_md->local_fragment_table_names.find(entry.first);
+                if (it == query_md->local_fragment_table_names.end()) {
+                    continue;
+                }
+                // Debug("Coordinator merge input payload debug for Query[%lu:%lu:%lu]. remote_fragment_id=%lu table=%s %s",
+                //         query_md->query_seq_num,
+                //         query_md->client_id,
+                //         query_md->retry_version,
+                //         entry.first,
+                //         it->second.c_str(),
+                //         SummarizePayloadForWarning(entry.second, 2, 4).c_str());
+                table_payloads[it->second].push_back(entry.second);
+                table_row_accounting[it->second].second += GetPayloadRowCount(entry.second);
+            }
+            // table_payloads.push_back({query_md->fanout_local_table_name, query_md->local_result_payload});
+            // table_row_accounting[query_md->fanout_local_table_name].first += GetPayloadRowCount(query_md->local_result_payload);
+            for (const auto &entry : query_md->remote_fragment_payloads) {
+                auto it = query_md->fanout_fragment_table_names.find(entry.first);
+                if (it == query_md->fanout_fragment_table_names.end()) {
+                    continue;
+                }
+                // Debug("Coordinator merge input payload debug for Query[%lu:%lu:%lu]. remote_fragment_id=%lu table=%s %s",
+                //         query_md->query_seq_num,
+                //         query_md->client_id,
+                //         query_md->retry_version,
+                //         entry.first,
+                //         it->second.c_str(),
+                //         SummarizePayloadForWarning(entry.second, 2, 4).c_str());
+                table_payloads[it->second].push_back(entry.second);
+                table_row_accounting[it->second].second += GetPayloadRowCount(entry.second);
+            }
+            bool has_empty_join_input = false;
+            std::string empty_join_table;
+            int64_t empty_join_local_rows = 0;
+            int64_t empty_join_remote_rows = 0;
+            for (const auto &entry : table_row_accounting) {
+                const int64_t local_rows = entry.second.first;
+                const int64_t remote_rows = entry.second.second;
+                const int64_t total_rows = local_rows + remote_rows;
+                if (total_rows == 0) {
+                    has_empty_join_input = true;
+                    empty_join_table = entry.first;
+                    empty_join_local_rows = local_rows;
+                    empty_join_remote_rows = remote_rows;
+                    break;
+                }
+            }
+
+            const bool join_query = IsLikelyJoinSql(query_md->fanout_root_query_cmd);
+            if (join_query && has_empty_join_input) {
+                const uint64_t build_empty_join = NowMonotonicMicros();
+                Debug("Coordinator short-circuits decomposed merge for Query[%lu:%lu:%lu]: join input table %s has 0 rows (local_rows=%ld remote_rows=%ld). Skipping deferred scans and temp-table materialization.",
+                        query_md->query_seq_num,
+                        query_md->client_id,
+                        query_md->retry_version,
+                        empty_join_table.c_str(),
+                        static_cast<long>(empty_join_local_rows),
+                        static_cast<long>(empty_join_remote_rows));
+                merged_payload = BuildShortCircuitJoinPayload(query_md->fanout_root_query_cmd);
+                merged = true;
+                empty_join_tracker.add(NowMonotonicMicros()-build_empty_join);
+            } else {
+                proto::ReadSet deferred_read_set;
+                QueryReadSetMgr deferred_rsm(&deferred_read_set, groupIdx, query_md->useOptimisticTxId);
+                uint64_t count = 0;
+                for (const auto &deferred : query_md->deferred_local_fragments) {
+                    const uint64_t deferred_begin = NowMonotonicMicros();
+                    std::string deferred_payload;
+                    const std::string query_text = query_md->fanout_root_query_cmd.empty()
+                        ? query_md->query_cmd
+                        : query_md->fanout_root_query_cmd;
+                    const bool rewritten = BuildDeferredIndexedProbePayload(
+                        query_md,
+                        count,
+                        query_text,
+                        deferred.first,
+                        deferred.second,
+                        query_md->local_fragment_payloads,
+                        query_md->local_fragment_table_names,
+                        query_md->remote_fragment_payloads,
+                        query_md->fanout_fragment_table_names,
+                        query_md->ts,
+                        query_md->useOptimisticTxId,
+                        table_store,
+                        &deferred_rsm,
+                        &query_md->snapshot_mgr,
+                        params.query_params.snapshotPrepared_k,
+                        static_cast<uint64_t>(groupIdx),
+                        query_md->query_seq_num,
+                        query_md->client_id,
+                        query_md->retry_version,
+                        &deferred_payload);
+                    if (!rewritten) {
+                        Panic("Rewritten defer fail");
+                    }
+                    // Debug("Coordinator deferred fragment payload debug for Query[%lu:%lu:%lu]. table=%s %s",
+                    //     query_md->query_seq_num,
+                    //     query_md->client_id,
+                    //     query_md->retry_version,
+                    //     deferred.first.c_str(),
+                    //     SummarizePayloadForWarning(deferred_payload, 2, 4).c_str());
+                    Debug("Coordinator deferred local fragment execution rows for Query[%lu:%lu:%lu]. table=%s rows=%ld",
+                        query_md->query_seq_num,
+                        query_md->client_id,
+                        query_md->retry_version,
+                        deferred.first.c_str(),
+                        static_cast<long>(GetPayloadRowCount(deferred_payload)));
+                    table_payloads[deferred.first].push_back(deferred_payload);
+                    table_row_accounting[deferred.first].first += GetPayloadRowCount(deferred_payload);
+                    deferred_query_tracker.add(NowMonotonicMicros() - deferred_begin);
+                    count++;
+                }
+                const uint64_t merge_start = NowMonotonicMicros();
+                premerge_tracker.add(merge_start - begin_premerge);
+                if(query_md->deferred_local_fragments.size() > 0) {
+                    AppendReadSet(result->mutable_query_read_set(), deferred_read_set);
+                }
+                Debug("Coordinator merges Query[%lu:%lu:%lu] with cmd %s ",
+                    query_md->query_seq_num,
+                    query_md->client_id,
+                    query_md->retry_version,
+                    query_md->fanout_root_query_cmd.c_str());
+                if(query_md->only_stitch) {
+                    merged = sharded_store->MergeJoinPayloads(
+                        query_md->fanout_root_query_cmd,
+                        table_payloads,
+                        merged_payload);
+                }
+                if(!merged) {
+                    merged = sharded_store->MergeShardResultsAndReExecute(
+                        query_md->fanout_root_query_cmd,
+                        table_payloads,
+                        query_md->ts,
+                        merged_payload,
+                        recreate_table ? query_md->pipeline : nullptr);
+                }
+                merge_and_execute_tracker.add(NowMonotonicMicros()-merge_start);
+            }
+        } else if(query_md->forwarded_og_query) {
+            Debug("executing forwarded og query");
+            merged = true;
+            // const uint64_t merge_start = NowMonotonicMicros();
+            merged_payload = MergeLocalAndRemotePayloads(query_md->local_fragment_payloads, query_md->remote_fragment_payloads);
+            // merge_and_execute_tracker.add(NowMonotonicMicros()-merge_start);
+        }
+    }
+    if (!merged && query_md->fanout_is_decomposed) {
+        Panic("Decomposed fanout merge failed in sharded store for Query[%lu:%lu:%lu]",
+                query_md->query_seq_num,
+                query_md->client_id,
+                query_md->retry_version);
+    }
+    if (merged) {
+        Debug("Coordinator merged result debug for Query[%lu:%lu:%lu]. mode=%s",
+                query_md->query_seq_num,
+                query_md->client_id,
+                query_md->retry_version,
+                query_md->fanout_is_decomposed ? "decomposed" : "whole");
+                // SummarizePayloadForWarning(merged_payload, 2, 4).c_str());
+    }
+    UW_ASSERT(!merged_payload.empty());
+    return merged_payload;
+}
 
 
 
+void Server::PlanMultiShardQuery(QueryMetaData *query_md, const std::string &queryId, const TransportAddress &remote,
+    const proto::QueryRequest &msg, const proto::Query *query) {
+    const uint64_t coord_planning_start = NowMonotonicMicros();
+    // query_md->pending_remote_groups.clear();
+    bool use_decomposed_path = false;
 
+    if (!params.query_params.signClientQueries && params.use_sharded_db) {
+        auto *sharded_store = dynamic_cast<ShardedTableStore *>(table_store);
+        if (sharded_store != nullptr) {
+            std::vector<uint64_t> target_groups_vec(query_md->initial_target_groups.begin(), query_md->initial_target_groups.end());
+            auto fragments = sharded_store->DecomposeIntoShardSubqueries(
+                query_md->query_cmd,
+                static_cast<uint64_t>(groupIdx),
+                query_md->only_stitch,
+                target_groups_vec);
 
+            std::map<uint64_t, std::vector<std::pair<std::string, std::string>>> fragments_by_group;
+            for (const auto &fragment : fragments) {
+                const uint64_t target_group = std::get<0>(fragment);
+                const std::string &table_name = std::get<1>(fragment);
+                const std::string &sql = std::get<2>(fragment);
+                if (sql.empty()) {
+                    Debug("Sharded DB generated invalid fragment for Query[%lu:%lu:%lu]. target_group=%lu table=%s sql=%s",
+                            query_md->query_seq_num,
+                            query_md->client_id,
+                            query_md->retry_version,
+                            target_group,
+                            table_name.c_str(),
+                            TruncateSqlForWarning(sql).c_str());
+                    continue;
+                }
+                if(table_name.empty()) {
+                    // this means it's the original query forwarded to multiple shards
+                    query_md->forwarded_og_query = true;
+                }
+                Debug("Sharded DB fragment generated for Query[%lu:%lu:%lu]. target_group=%lu table=%s sql=%s",
+                        query_md->query_seq_num,
+                        query_md->client_id,
+                        query_md->retry_version,
+                        target_group,
+                        table_name.c_str(),
+                        TruncateSqlForWarning(sql).c_str());
+                fragments_by_group[target_group].push_back({table_name, sql});
+            }
+            plan_tracker.add(NowMonotonicMicros()-coord_planning_start);
 
+            if (!fragments_by_group.empty()) {
+                const bool all_fragments_local =
+                    fragments_by_group.size() == 1 &&
+                    fragments_by_group.find(static_cast<uint64_t>(groupIdx)) != fragments_by_group.end();
+                const bool has_remote_fragments = !all_fragments_local;
+
+                if (all_fragments_local) {
+                    use_decomposed_path = true;
+                    query_md->fanout_started = false;
+                    query_md->fanout_is_decomposed = false;
+                    // query_md->pending_remote_groups.clear();
+                    query_md->pending_remote_fragment_ids.clear();
+                    query_md->verified_remote_fragment_ids.clear();
+                    // query_md->remote_result_payloads.clear();
+                    query_md->remote_fragment_payloads.clear();
+                    query_md->fanout_fragment_table_names.clear();
+                    query_md->deferred_local_fragments.clear();
+                    query_md->local_fragment_table_names.clear();
+                    query_md->pending_local_fragment_ids.clear();
+                    query_md->query_cmd = query_md->fanout_root_query_cmd.empty()
+                        ? query_md->query_cmd
+                        : query_md->fanout_root_query_cmd;
+                    query_md->initial_target_groups.clear();
+                    query_md->initial_target_groups.insert(static_cast<uint64_t>(groupIdx));
+                    Debug("Coordinator short-circuits cross-shard fanout for Query[%lu:%lu:%lu] %s: all generated fragments are local to group %d; executing full original query locally (no fragment execution/merge)",
+                            query_md->query_seq_num,
+                            query_md->client_id,
+                            query_md->retry_version,
+                            query->query_cmd().c_str(),
+                            groupIdx);
+                } else {
+                    use_decomposed_path = true;
+                    query_md->fanout_started = true;
+                    query_md->fanout_is_decomposed = true;
+                    // stats.Increment("multi_shard_query");
+                    Debug("Coordinator dispatched decomposed cross-shard fanout for Query[%lu:%lu:%lu] %s",
+                                query_md->query_seq_num,
+                                query_md->client_id,
+                                query_md->retry_version, query_md->query_cmd.c_str());
+                    size_t total_fragments = 0;
+                    for (const auto &entry : fragments_by_group) {
+                        total_fragments += entry.second.size();
+                    }
+                    Debug("Coordinator selected decomposed cross-shard execution for Query[%lu:%lu:%lu]. groups=%zu fragments=%zu",
+                            query_md->query_seq_num,
+                            query_md->client_id,
+                            query_md->retry_version,
+                            fragments_by_group.size(),
+                            total_fragments);
+
+                    bool picked_local = false;
+                    uint64_t fragment_id = 1;
+                    Timestamp fragment_exec_ts(query->timestamp());
+                    std::unordered_set<std::string> tables;
+                    for (const auto &entry : fragments_by_group) {
+                        const uint64_t target_group = entry.first;
+                        for (const auto &fragment : entry.second) {
+                            uint64_t start_fragment = NowMonotonicMicros();
+                            const std::string &subquery_table = fragment.first;
+                            const std::string &subquery_sql = fragment.second;
+                            if (subquery_sql.empty()) {
+                                continue;
+                            }
+                            if(subquery_table.empty()) {
+                                // should just forward original query
+                                UW_ASSERT(subquery_sql == query_md->fanout_root_query_cmd);
+                            } else {
+                                tables.insert(subquery_table);
+                            }
+
+                            if (target_group == static_cast<uint64_t>(groupIdx)) {
+                                if (has_remote_fragments &&
+                                    IsLikelyFullTableScanFragment(subquery_sql)) {
+                                    query_md->deferred_local_fragments.push_back({subquery_table, subquery_sql});
+                                    Debug("Coordinator defers local fragment until remote shard results are available for Query[%lu:%lu:%lu]. table=%s sql=%s",
+                                            query_md->query_seq_num,
+                                            query_md->client_id,
+                                            query_md->retry_version,
+                                            subquery_table.c_str(),
+                                            TruncateSqlForWarning(subquery_sql).c_str());
+                                    continue;
+                                }
+
+                                const uint64_t this_fragment_id = fragment_id++;
+                                // Execute local fragment through the primary query path.
+                                if (!picked_local) {
+                                    query_md->query_cmd = subquery_sql;
+                                    Debug("Coordinator executing local decomposed fragment for Query[%lu:%lu:%lu]. table=%s group=%lu",
+                                            query_md->query_seq_num,
+                                            query_md->client_id,
+                                            query_md->retry_version,
+                                            subquery_table.c_str(),
+                                            target_group);
+                                    Debug("Coordinator local fragment SQL for Query[%lu:%lu:%lu]. target_group=%lu sql=%s",
+                                        query_md->query_seq_num,
+                                        query_md->client_id,
+                                        query_md->retry_version,
+                                        target_group,
+                                        TruncateSqlForWarning(subquery_sql).c_str());
+                                    picked_local = true;
+                                    query_md->this_local_fragment = this_fragment_id;
+                                    // Debug("Local fragment is %lu", query_md->this_local_fragment);
+                                    query_md->local_fragment_table_names[this_fragment_id] = subquery_table;
+                                    query_md->local_non_deferred_fragments.push_back({subquery_table, subquery_sql});
+                                    continue;
+                                }
+                                // Panic("Multiple local fragments");
+                                query_md->pending_local_fragment_ids.insert(this_fragment_id);
+                                query_md->local_fragment_table_names[this_fragment_id] = subquery_table;
+                                query_md->local_non_deferred_fragments.push_back({subquery_table, subquery_sql});
+
+                                bool use_opt_txid = query_md->useOptimisticTxId;
+                                uint64_t snap_prep_k = params.query_params.snapshotPrepared_k;
+                                uint64_t q_seq = query_md->query_seq_num;
+                                uint64_t cl_id = query_md->client_id;
+                                uint64_t ret_ver = query_md->retry_version;
+
+                                transport->DispatchTP_noCB([this, queryId, this_fragment_id, subquery_sql, subquery_table, target_group, fragment_exec_ts, use_opt_txid, snap_prep_k, q_seq, cl_id, ret_ver, start_fragment]() {
+                                    proto::ReadSet local_fragment_read_set;
+                                    QueryReadSetMgr local_fragment_rsm(&local_fragment_read_set, groupIdx, use_opt_txid);
+                                    
+                                    proto::LocalSnapshot lambda_local_ss;
+                                    SnapshotManager lambda_snapshot_mgr(&params.query_params);
+                                    lambda_snapshot_mgr.InitLocalSnapshot(&lambda_local_ss, q_seq, cl_id, id, use_opt_txid);
+
+                                    std::string local_fragment_payload = table_store->EagerExecAndSnapshot(
+                                        subquery_sql,
+                                        fragment_exec_ts,
+                                        lambda_snapshot_mgr,
+                                        local_fragment_rsm,
+                                        snap_prep_k);
+
+                                    const int64_t local_fragment_rows = GetPayloadRowCount(local_fragment_payload);
+                                    Debug("Coordinator executed additional local decomposed fragment asynchronously for Query[%lu:%lu:%lu]. fragment_id=%lu target_group=%lu table=%s sql=%s rows=%ld",
+                                            q_seq, cl_id, ret_ver, this_fragment_id, target_group, subquery_table.c_str(),
+                                            TruncateSqlForWarning(subquery_sql).c_str(), static_cast<long>(local_fragment_rows));
+
+                                    local_fragments_tracker.add(NowMonotonicMicros() - start_fragment);
+
+                                    queryMetaDataMap::accessor q_acc;
+                                    if (queryMetaData.find(q_acc, queryId)) {
+                                        QueryMetaData *q_md = q_acc->second;
+                                        
+                                        proto::ReadSet *main_read_set = q_md->queryResultReply->mutable_result()->mutable_query_read_set();
+                                        AppendReadSet(main_read_set, local_fragment_read_set);
+                                        
+                                        proto::LocalSnapshot *main_local_ss = q_md->queryResultReply->mutable_result()->mutable_local_ss();
+                                        if (!main_local_ss->has_replica_id()) {
+                                            q_md->snapshot_mgr.InitLocalSnapshot(main_local_ss, q_md->query_seq_num, q_md->client_id, id, q_md->useOptimisticTxId);
+                                        }
+                                        main_local_ss->MergeFrom(lambda_local_ss);
+
+                                        q_md->local_fragment_payloads[this_fragment_id] = std::move(local_fragment_payload);
+                                        q_md->pending_local_fragment_ids.erase(this_fragment_id);
+                                        UW_ASSERT(q_md->fanout_is_decomposed);
+                                        bool ready = q_md->pending_local_fragment_ids.empty() && q_md->pending_remote_fragment_ids.empty();
+
+                                        if (ready) {
+                                            Debug("Coordinator has all required cross-shard inputs for Query[%lu:%lu:%lu]; sending merged reply from asynchronously executed local fragment",
+                                                    q_md->query_seq_num, q_md->client_id, q_md->retry_version);
+                                            if (q_md->profile_split_dispatch_us != 0) {
+                                                wait_for_sharded_tracker.add(NowMonotonicMicros() - q_md->profile_split_dispatch_us);
+                                            }
+                                            SendQueryReply(q_md);
+                                        }
+                                    }
+                                    return nullptr;
+                                });
+
+                                continue;
+                            }
+
+                            const uint64_t this_fragment_id = fragment_id++;
+                            const uint64_t fragment_req_id = (query_md->req_id << 16) ^ this_fragment_id;
+                            // const uint64_t fragment_req_id = query_md->req_id; // should be same req id???
+                            proto::Query subquery = *query;
+                            subquery.set_query_cmd(subquery_sql);
+                            subquery.set_query_manager(target_group);
+                            subquery.set_primary_coordinator_group(query_md->primary_coordinator_group);
+                            subquery.clear_initial_target_groups();
+                            subquery.add_initial_target_groups(target_group);
+                            Debug("Setting subquery relay ID to %s", BytesToHex(queryId, 16).c_str());
+                            subquery.set_relay_query_id(queryId);
+                            subquery.set_relay_fragment_id(this_fragment_id);
+
+                            proto::QueryRequest subquery_req;
+                            subquery_req.set_req_id(fragment_req_id);
+                            if (msg.has_optimistic_txid()) subquery_req.set_optimistic_txid(msg.optimistic_txid());
+                            subquery_req.set_designated_for_reply(false);
+                            if (msg.has_eager_exec()) subquery_req.set_eager_exec(msg.eager_exec());
+                            if (msg.has_is_point()) subquery_req.set_is_point(false);
+                            *subquery_req.mutable_query() = subquery;
+
+                            proto::ShardedQueryRequest fanout_msg;
+                            fanout_msg.set_req_id(fragment_req_id);
+                            fanout_msg.set_replica_id(id);
+                            fanout_msg.set_target_group(target_group);
+                            *fanout_msg.mutable_query_request() = subquery_req;
+                            Debug("Dispatching decomposed fragment for Query[%lu:%lu:%lu]. fragment_id=%lu req_id=%lu target_group=%lu table=%s sql=%s",
+                                    query_md->query_seq_num,
+                                    query_md->client_id,
+                                    query_md->retry_version,
+                                    this_fragment_id,
+                                    fragment_req_id,
+                                    target_group,
+                                    subquery_table.c_str(),
+                                    TruncateSqlForWarning(subquery_sql).c_str());
+                            // const uint64_t dispatch_start_us = NowMonotonicMicros();
+                            if(query_md->remote_fragment_payloads.find(this_fragment_id) == query_md->remote_fragment_payloads.end()) {
+                                query_md->pending_remote_fragment_ids.insert(this_fragment_id);
+                            }
+                            if(params.direct_send_to_replica && query_md->remote_fragment_payloads.find(this_fragment_id) == query_md->remote_fragment_payloads.end()) {
+                                query_md->verified_remote_fragment_ids.insert(this_fragment_id);
+                            }
+                            query_md->fanout_fragment_table_names[this_fragment_id] = subquery_table;
+
+                            if(params.direct_send_to_replica) {
+                                // send to corresponding replica in other group
+                                fanout_msg.set_sent_group(groupIdx);
+                                transport->SendMessageToReplica(this, target_group, idx, fanout_msg);
+                                if(!params.ignore_subquery_confirmation) {
+                                    transport->SendMessage(this, remote, fanout_msg);
+                                }
+                            } else {
+                                transport->SendMessage(this, remote, fanout_msg);
+                            }
+                            // query_md->profile_split_dispatch_us += (NowMonotonicMicros() - dispatch_start_us);
+
+                            // query_md->pending_remote_groups.insert(target_group);
+                            send_fragments_tracker.add(NowMonotonicMicros() - start_fragment);
+                        }
+                    }
+
+                    if (!query_md->pending_remote_fragment_ids.empty()) {
+                        // !query_md->pending_remote_groups.empty() || 
+                        Debug("Coordinator dispatched decomposed cross-shard fanout for Query[%lu:%lu:%lu]. pending_remote_fragments=%zu",
+                                query_md->query_seq_num,
+                                query_md->client_id,
+                                query_md->retry_version,
+                                query_md->pending_remote_fragment_ids.size());
+                        query_md->profile_split_dispatch_us = NowMonotonicMicros();
+                        // if(!query_md->forwarded_og_query && !params.direct_send_to_replica) {
+                        //     // construct sharded tablestore early?
+                        //     // only if you are not directly sending to replica
+                        //     // otherwise you would have to recreate sometimes if query is re-executed (not in sync)
+                        //     uint64_t create_temp = NowMonotonicMicros();
+                        //     auto pipelineInfo = sharded_store->CreateTempPipelineWithTables(tables);
+                        //     query_md->catalog = std::move(pipelineInfo.first);
+                        //     query_md->pipeline = std::move(pipelineInfo.second);
+                        //     create_temp_tracker.add(NowMonotonicMicros() - create_temp);
+                        // }
+                    }
+                    if(query_md->deferred_local_fragments.size() > 0) {
+                        // build deferred local fragments
+                        uint64_t count = 0;
+                        for(const auto deferred : query_md->deferred_local_fragments) {
+                            BuildDeferredJoinTemplate(query_md, count, query_md->fanout_root_query_cmd,
+                                deferred.first, deferred.second, static_cast<uint64_t>(groupIdx));
+                            count++;
+                        }
+                    }
+                    if(!picked_local) {
+                        // picked local is false, which means we don't run any query locally ... should never trigger
+                        Panic("picked local is false for query [%lu:%lu:%lu]",
+                                query_md->query_seq_num,
+                                query_md->client_id,
+                                query_md->retry_version);
+                        return;
+                    }
+                }
+            }
+        }
+    }
+}
+
+void Server::RunRemainingLocalFragments(QueryMetaData *query_md, const std::string &queryId, const Timestamp &fragment_exec_ts) {
+    for(int i = 1; i < query_md->local_non_deferred_fragments.size(); i++) {
+        // Panic("Running extra local fragments?");
+        // this is for snapshot
+        uint64_t this_fragment_id = i;
+        query_md->pending_local_fragment_ids.insert(i);
+        std::string subquery_sql = query_md->local_non_deferred_fragments[i].second;
+        std::string subquery_table = query_md->local_non_deferred_fragments[i].first;
+        bool use_opt_txid = query_md->useOptimisticTxId;
+        transport->DispatchTP_noCB([this, queryId, this_fragment_id, subquery_sql, subquery_table, fragment_exec_ts, use_opt_txid]() {
+            proto::ReadSet local_fragment_read_set;
+            QueryReadSetMgr local_fragment_rsm(&local_fragment_read_set, groupIdx, use_opt_txid);
+
+            queryMetaDataMap::accessor q_acc;
+            if (queryMetaData.find(q_acc, queryId)) {
+                QueryMetaData *q_md = q_acc->second;
+                std::string local_fragment_payload = ExecQuery(local_fragment_rsm, q_md, true);
+
+                
+                proto::ReadSet *main_read_set = q_md->queryResultReply->mutable_result()->mutable_query_read_set();
+                // can't feed main read set direclty because it rsm clears readset
+                AppendReadSet(main_read_set, local_fragment_read_set);
+                // don't think below is necessary
+                // proto::LocalSnapshot *main_local_ss = q_md->queryResultReply->mutable_result()->mutable_local_ss();
+                // if (!main_local_ss->has_replica_id()) {
+                //     q_md->snapshot_mgr.InitLocalSnapshot(main_local_ss, q_md->query_seq_num, q_md->client_id, id, q_md->useOptimisticTxId);
+                // }
+                // main_local_ss->MergeFrom(lambda_local_ss); 
+
+                q_md->local_fragment_payloads[this_fragment_id] = std::move(local_fragment_payload);
+                q_md->pending_local_fragment_ids.erase(this_fragment_id);
+                UW_ASSERT(q_md->fanout_is_decomposed);
+                bool ready = q_md->pending_local_fragment_ids.empty() && q_md->pending_remote_fragment_ids.empty();
+
+                if (ready) {
+                    Debug("Coordinator has all required cross-shard inputs for Query[%lu:%lu:%lu]; sending merged reply from asynchronously executed local fragment",
+                            q_md->query_seq_num, q_md->client_id, q_md->retry_version);
+                    if (q_md->profile_split_dispatch_us != 0) {
+                        wait_for_sharded_tracker.add(NowMonotonicMicros() - q_md->profile_split_dispatch_us);
+                    }
+                    SendQueryReply(q_md);
+                }
+            }
+            return nullptr;
+        });
+    }
+}
+
+void Server::BuildDeferredJoinTemplate(QueryMetaData *query_md, uint64_t fragment_id,
+                                      const std::string &query_text,
+                                      const std::string &deferred_table_name,
+                                      const std::string &deferred_fragment_sql,
+                                      uint64_t group_idx) { 
+    if(deferred_table_name.empty()) {
+        return;
+    }
+    if (!IsLikelyFullTableScanFragment(deferred_fragment_sql)) {
+        return;
+    }
+    auto *sharded_store = dynamic_cast<ShardedTableStore *>(table_store);
+    if (sharded_store == nullptr) {
+        return;
+    }
+    DeferredStruct* def = &query_md->deferred_probe_meta[fragment_id];
+
+    if (!sharded_store->GetProbeableLookupColumns(deferred_table_name, def->probe_cols)) {
+        return;
+    }
+
+    const auto join_pairs = sharded_store->ExtractJoinEqualityPairs(query_text, group_idx);
+    if (join_pairs.empty()) {
+        return;
+    }
+    // Clear old values if this fragment may already exist
+    def->deferred_to_producer_cols.clear();
+    def->producer_candidates.clear();
+
+    for (const auto& p : join_pairs) {
+        for (const auto& probe_col_raw : def->probe_cols) {
+            const std::string probe_col = ToLowerCopy(probe_col_raw);
+
+            if (p.first == probe_col && p.second != probe_col) {
+                def->deferred_to_producer_cols[probe_col].insert(p.second);
+            } else if (p.second == probe_col && p.first != probe_col) {
+                def->deferred_to_producer_cols[probe_col].insert(p.first);
+            }
+        }
+    }
+    for (const auto& probe_col_raw : def->probe_cols) {
+        const std::string probe_col = ToLowerCopy(probe_col_raw);
+
+        auto it_prod =
+            def->deferred_to_producer_cols.find(probe_col);
+
+        if (it_prod == def->deferred_to_producer_cols.end() ||
+            it_prod->second.empty()) {
+            continue;
+        }
+
+        def->producer_candidates.reserve(
+            def->producer_candidates.size() + it_prod->second.size() * 2);
+
+        for (const auto& c : it_prod->second) {
+            def->producer_candidates.push_back(c);
+            def->producer_candidates.push_back(StripQualifier(c));
+        }
+    }
+}
 
 
 } // namespace pequinstore

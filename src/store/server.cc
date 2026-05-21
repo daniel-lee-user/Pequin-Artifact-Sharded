@@ -231,13 +231,15 @@ const std::string partitioner_args[] = {
 	"default",
   "warehouse_dist_items",
   "warehouse",
-  "rw_sql"
+  "rw_sql",
+  "seats_sql"
 };
 const partitioner_t parts[] {
   DEFAULT,
   WAREHOUSE_DIST_ITEMS,
   WAREHOUSE,
-  RW_SQL
+  RW_SQL,
+  SEATS_SQL
 };
 static bool ValidatePartitioner(const char* flagname,
     const std::string &value) {
@@ -408,6 +410,10 @@ DEFINE_bool(pequin_simulate_inconsistency, false, "skip applying writes at 2 out
 DEFINE_bool(pequin_disable_prepare_visibility, false, "do not make prepared writes visible.");
 DEFINE_bool(use_sharded_db, false, "use sharded db layer instead of peloton");
 DEFINE_bool(pequin_enable_query_profiling, false, "enable query profiling");
+DEFINE_bool(pequin_direct_send_replica, false, "directly send to replica");
+DEFINE_bool(pequin_ignore_subquery_confirmation, false, "direct send shard data to replica without client confirmation");
+DEFINE_bool(pequin_use_client_shard_data, false, "use client shard data instead of request from replica");
+
 DEFINE_uint64(pequin_query_profiling_report_every, 1000, "print query profiling summary every N queries");
 DEFINE_uint64(pequin_query_profiling_slow_threshold_us, 5000, "log query text when latency exceeds this threshold (microseconds)");
 
@@ -644,6 +650,11 @@ int main(int argc, char **argv) {
       part = new RWSQLPartitioner(FLAGS_num_tables);
       break;
     }
+    case SEATS_SQL:
+    {
+      part = new SeatsSQLPartitioner(unused);
+      break;
+    }
     default:
       NOT_REACHABLE();
   }
@@ -876,7 +887,11 @@ int main(int argc, char **argv) {
                                       FLAGS_indicus_sign_client_proposals,
                                       FLAGS_indicus_rts_mode,
                                       query_params,
-                                      FLAGS_use_sharded_db);
+                                      FLAGS_use_sharded_db,
+                                      FLAGS_pequin_direct_send_replica,
+                                      FLAGS_pequin_ignore_subquery_confirmation,
+                                      FLAGS_pequin_use_client_shard_data,
+                                      false); //setting coordinator client side doesn't matter
 
       Debug("Starting new server object");
       Notice("FILE PATH: %s", FLAGS_data_file_path.c_str());

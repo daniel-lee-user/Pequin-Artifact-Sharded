@@ -250,12 +250,13 @@ void VersionedKVStore<T, V>::put(const std::string &key, const V &value,
   // }
   
   // Remove old version at this timestamp if it exists, then insert new one
-  VersionedKVStore<T, V>::VersionedValue new_val(t, value);
-  auto it = a->second.find(new_val);
+  VersionedValue probe(t);
+  auto it = a->second.find(probe);
   if (it != a->second.end()) {
-    a->second.erase(it);
+      // Warning("Erasing existing version");
+      a->second.erase(it);
   }
-  a->second.insert(new_val);
+  a->second.insert(VersionedKVStore<T, V>::VersionedValue(t, value));
 }
 
 /*

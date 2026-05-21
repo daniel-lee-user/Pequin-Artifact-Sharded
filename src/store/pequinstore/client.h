@@ -158,7 +158,13 @@ class Client : public ::Client {
 
    void SetInvolvedGroups(std::vector<uint64_t> &involved_groups_){
       involved_groups = std::move(involved_groups_);
-      queryMsg.set_query_manager(involved_groups[0]);
+    UW_ASSERT(!involved_groups.empty());
+    queryMsg.set_query_manager(involved_groups[0]);
+    queryMsg.set_primary_coordinator_group(involved_groups[0]);
+      queryMsg.clear_initial_target_groups();
+      for (const auto &g : involved_groups) {
+        queryMsg.add_initial_target_groups(g);
+      }
     }
 
     void SetQueryId(Client *client){

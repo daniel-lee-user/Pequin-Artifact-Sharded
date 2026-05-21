@@ -30,13 +30,21 @@ inline void EncodeValueToKey(const type::Value& val, std::string& key) {
       break;
     }
     case type::TypeId::VARCHAR: {
-      // For strings, just append them (they're already comparable)
-      const std::string& str_val = val.GetAs<std::string>();
-      // Use length prefix to avoid ambiguity
-      uint32_t len = str_val.length();
+      // Peloton varlen values are stored as (pointer,len), not std::string.
+      // Use raw data accessors to avoid invalid reinterpret_cast and crashes.
+      if (val.IsNull()) {
+        uint32_t null_marker = 0xFFFFFFFFu;
+        uint32_t marker_be = __builtin_bswap32(null_marker);
+        key.append(reinterpret_cast<const char*>(&marker_be), sizeof(marker_be));
+        break;
+      }
+      uint32_t len = val.GetLength();
+      const char* data = val.GetData();
       uint32_t len_be = __builtin_bswap32(len);
       key.append(reinterpret_cast<const char*>(&len_be), sizeof(len_be));
-      key.append(str_val);
+      if (data != nullptr && len > 0) {
+        key.append(data, len);
+      }
       break;
     }
     case type::TypeId::BOOLEAN: {

@@ -80,11 +80,18 @@ ExecutionResult InsertExecutor::Execute(const QueryContext& context) {
           context.GetCommitProof());
       if (inserted_row) {
         insert_count++;
+        if(is_purge) {
+          // Warning("For query %s failed to insert at timestamp [%lu:%lu], purge is %d", context.getQueryStr(), version_id.getID(), version_id.getTimestamp(), is_purge);
+          UW_ASSERT(inserted_row->IsPurged());
+        }
       } else {
+        Warning("For query %s failed to insert at timestamp [%lu:%lu], purge is %d", context.getQueryStr().c_str(), version_id.getID(), version_id.getTimestamp(), is_purge);
         return ExecutionResult::Error(Status::ExecutionError(
             is_purge ? "Failed to purge/restore row" : "Failed to insert row"));
       }
     } catch (const std::exception& e) {
+      Warning("For query %s failed to insert at timestamp [%lu:%lu], purge is %d", context.getQueryStr().c_str(), version_id.getID(), version_id.getTimestamp(), is_purge);
+      Panic("error: %s", e.what());
       return ExecutionResult::Error(Status::ExecutionError(e.what()));
     }
   }

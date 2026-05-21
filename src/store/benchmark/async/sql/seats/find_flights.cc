@@ -73,7 +73,7 @@ transaction_status_t SQLFindFlights::Execute(SyncClient &client) {
         }
     } 
 
-    //GetFlights - up to 2 nearby airports
+    // GetFlights - up to 2 nearby airports
     if (nearby_airports.size() == 0){
         if(useReflexiveQueries) {
             query = fmt::format("SELECT f_id, f_al_id, f_depart_ap_id, f_depart_time, f_arrive_ap_id, f_arrive_time, al_name, al_iattr00, al_iattr01 FROM {}, {} " 
@@ -117,6 +117,12 @@ transaction_status_t SQLFindFlights::Execute(SyncClient &client) {
         }
     }
 
+    // just select a random flight_id and then query it
+    // int flight_id = std::uniform_int_distribution<int>(1, 76049)(gen);
+    // query = fmt::format("SELECT f_id, f_al_id, f_depart_ap_id, f_depart_time, f_arrive_ap_id, f_arrive_time, al_name, al_iattr00, al_iattr01 FROM {}, {} " 
+    //                         "WHERE (f_id = {} and f_al_id = al_id) "
+    //                         "LIMIT {}", 
+    //                         FLIGHT_TABLE, AIRLINE_TABLE, flight_id, MAX_NUM_FLIGHTS);
     client.Query(query, queryResult, timeout);
 
     GetFlightsResultRow flight_row;

@@ -195,6 +195,12 @@ Server::Server(const transport::Configuration &config, int groupIdx, int idx,
     // table_store->RegisterTableSchema(table_registry_path);
 
     table_store->sql_interpreter.RegisterPartitioner(part, numShards, numGroups, groupIdx);
+    if (params.use_sharded_db) {
+      auto *sharded_store = dynamic_cast<ShardedTableStore *>(table_store);
+      if (sharded_store != nullptr) {
+        sharded_store->SetRoutingContext(part, numShards, numGroups);
+      }
+    }
 
     // TODO: Create lambda/function for setting Table Version
     // Look at store and preparedWrites ==> pick larger (if read_prepared true)
@@ -498,6 +504,16 @@ void Server::ReceiveMessageInternal(const TransportAddress &remote, const std::s
     ManageDispatchRequestTx(remote, data);
   } else if (type == supplyTx.GetTypeName()) {
     ManageDispatchSupplyTx(remote, data);
+  } else if (type == shardedQueryResultData.GetTypeName()) {
+    ManageDispatchShardedQueryResultData(remote, data);
+  } else if (type == shardedQueryRequest.GetTypeName()) {
+    ManageDispatchShardedQueryRequest(remote, data);
+  } else if (type == shardedHashedResult.GetTypeName()) {
+    ManageDispatchShardedHashedResult(remote, data);
+  } else if (type == shardedQueryResultFetchRequest.GetTypeName()) {
+    ManageDispatchShardedQueryResultFetchRequest(remote, data);
+  } else if (type == shardedQueryResultFetchResponse.GetTypeName()) {
+    ManageDispatchShardedQueryResultFetchResponse(remote, data);
   }
   // Checkpoint Messages
 
@@ -1329,7 +1345,25 @@ void Server::Inform_P1_GC_Leader(proto::Phase1Reply &reply, proto::Transaction &
                                                                            // Optimize this in future iterations.
 void Server::HandlePhase1(const TransportAddress &remote, proto::Phase1 &msg) {
   // dummyTx = msg.txn(); //PURELY TESTING PURPOSES!!: NOTE WARNING
+  // count++;
+  // if(count % kShardedProfilingFrequency == 0) {
+  //   std::cerr << "----------------------------------------------" << std::endl;
+  //   std::cerr << "local fragment mean is " << local_fragments_tracker.mean() << std::endl;
+  //   std::cerr << "send fragment request mean is " << send_fragments_tracker.mean() << std::endl;
+  //   std::cerr << "send to shard mean is " << send_to_shard_tracker.mean() << std::endl;
+  //   std::cerr << "merge readset mean is " << merge_readset_tracker.mean() << std::endl;
+  //   std::cerr << "merge and execute mean is " << merge_and_execute_tracker.mean() << std::endl;
+  //   std::cerr << "plan for sharded queries mean is " << plan_tracker.mean() << std::endl;
+  //   std::cerr << "deferred queries mean is " << deferred_query_tracker.mean() << std::endl;
+  //   std::cerr << "local query handle mean is " << local_query_tracker.mean() << std::endl;
+  //   std::cerr << "empty join tracker mean is " << empty_join_tracker.mean() << std::endl;
+  //   std::cerr << "execute deferred query mean is " << deferred_query_executor_tracker.mean() << std::endl;
+  //   std::cerr << "wait for fragment mean is " << wait_for_sharded_tracker.mean() << std::endl;
+  //   std::cerr << "premerge time is " << premerge_tracker.mean() << std::endl;
+  //   std::cerr << "fragment query process time is " << process_fragment_query_tracker.mean() << std::endl;
+  //   // std::cerr << "create temp mean is " << create_temp_tracker.mean() << std::endl;
 
+  // }
    proto::Transaction *txn;
   if(params.signClientProposals){
     txn = new proto::Transaction();
@@ -2199,6 +2233,7 @@ void Server::HandleAbort(const TransportAddress &remote,
   for (const auto &query_id: abort->query_ids()){
     queryMetaDataMap::accessor q;
     if(queryMetaData.find(q, query_id)){
+      Debug("Deleting all QueryMD[%lu:%lu:%lu] in abort for queryId: %s (bytes)", q->second->query_seq_num, q->second->client_id, q->second->retry_version, BytesToHex(query_id, 16).c_str());
       //erase current retry version from missing (Note: all previous ones must have been deleted via ClearMetaData)
 
       // auto query_retry_id = QueryRetryId(query_id, q->second->retry_version, (params.query_params.signClientQueries && params.query_params.cacheReadSet && params.hashDigest));
@@ -2216,6 +2251,36 @@ void Server::HandleAbort(const TransportAddress &remote,
       queryMetaData.erase(q); 
     }
     q.release();
+    queryIdToFragmentMap::accessor fragAcc;
+    if (queryIdToFragmentQueryID.find(fragAcc, query_id)) {
+      for (const auto &fragment_query_id : fragAcc->second) {
+          queryMetaDataMap::accessor q2;
+          if (queryMetaData.find(q2, fragment_query_id)) {
+              queryMissingTxns.erase(
+                  QueryRetryId(
+                      fragment_query_id,
+                      q2->second->retry_version,
+                      (params.query_params.signClientQueries &&
+                      params.query_params.cacheReadSet &&
+                      params.hashDigest)
+                  )
+              );
+
+              QueryMetaData *query_md = q2->second;
+
+              ClearRTS(
+                  query_md->queryResultReply->result()
+                      .query_read_set().read_set(),
+                  query_md->ts
+              );
+
+              delete query_md;
+
+              queryMetaData.erase(q2);
+          }
+      }
+      queryIdToFragmentQueryID.erase(fragAcc);
+    }
 
     //Delete any possibly subscribed queries.
     // subscribedQueryMap::accessor sq;

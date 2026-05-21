@@ -86,7 +86,9 @@ bool MergeJoinExecutor::Execute(
             }
           }
           join_tuples.emplace_back(left_rows[l].primary_key,
-                                   right_rows[r].primary_key);
+                                   right_rows[r].primary_key,
+                                   left_rows[l].row_holder,
+                                   right_rows[r].row_holder);
         }
       }
     }

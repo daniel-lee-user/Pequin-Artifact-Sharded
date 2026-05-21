@@ -10,9 +10,15 @@
 #include "store/pequinstore/sharded-query-engine/catalog/catalog.h"
 #include "store/common/query_result/query_result_proto_builder.h"
 #include "lib/assert.h"
+#include "store/pequinstore/sharded-query-engine/parser/sql_parser_adapter.h"
+#include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <iostream>
 #include <thread>
+#include <unordered_map>
+#include <set>
+#include <sstream>
 
 namespace pequinstore {
 
@@ -24,6 +30,182 @@ std::string TruncateQueryForLog(const std::string &query, size_t max_len = 800) 
   }
   return query.substr(0, max_len) + " ...";
 }
+
+uint64_t NowMonotonicMicrosInterface() {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<uint64_t>(ts.tv_sec) * 1000 * 1000 +
+           static_cast<uint64_t>(ts.tv_nsec / 1000);
+}
+
+
+// std::string TruncateValueForLog(const std::string &value, size_t max_len = 64) {
+//   if (value.size() <= max_len) {
+//     return value;
+//   }
+//   return value.substr(0, max_len) + "...";
+// }
+
+// std::string SummarizeSerializedSqlResultForLog(const std::string &payload,
+//                                                size_t max_rows = 2,
+//                                                size_t max_cols = 6) {
+//   SQLResult parsed;
+//   if (!parsed.ParseFromString(payload)) {
+//     return "parse=failed";
+//   }
+
+//   std::ostringstream ss;
+//   ss << "parse=ok rows=" << parsed.rows_size() << " cols=" << parsed.column_names_size();
+//   const size_t row_limit = std::min(max_rows, static_cast<size_t>(parsed.rows_size()));
+//   for (size_t r = 0; r < row_limit; ++r) {
+//     const auto &row = parsed.rows(static_cast<int>(r));
+//     ss << " sample_row" << r << "={";
+//     const size_t col_limit = std::min(max_cols, static_cast<size_t>(row.fields_size()));
+//     for (size_t c = 0; c < col_limit; ++c) {
+//       if (c > 0) ss << ",";
+//       const std::string col_name = (c < static_cast<size_t>(parsed.column_names_size()))
+//           ? parsed.column_names(static_cast<int>(c))
+//           : ("col" + std::to_string(c));
+//       ss << col_name << "=" << TruncateValueForLog(row.fields(static_cast<int>(c)).data());
+//     }
+//     if (static_cast<size_t>(row.fields_size()) > col_limit) {
+//       ss << ",...";
+//     }
+//     ss << "}";
+//   }
+//   return ss.str();
+// }
+
+// std::string SummarizeExecutionResultForLog(const sharddb::executor::ExecutionResult &exec_result,
+//                                            size_t max_rows = 2,
+//                                            size_t max_cols = 8) {
+//   std::ostringstream ss;
+//   ss << "rows=" << exec_result.result_rows.size()
+//      << " cols=" << exec_result.column_names.size()
+//      << " is_join=" << (exec_result.IsJoinResult() ? 1 : 0);
+
+//   if (exec_result.IsJoinResult()) {
+//     const auto materialized_rows = exec_result.MaterializeJoinResult();
+//     ss << " join_rows=" << materialized_rows.size();
+//     const size_t row_limit = std::min(max_rows, materialized_rows.size());
+//     for (size_t r = 0; r < row_limit; ++r) {
+//       ss << " sample_row" << r << "={";
+//       const size_t col_limit = std::min(max_cols, materialized_rows[r].size());
+//       for (size_t c = 0; c < col_limit; ++c) {
+//         if (c > 0) ss << ",";
+//         const std::string col_name = (c < exec_result.column_names.size())
+//             ? exec_result.column_names[c]
+//             : ("col" + std::to_string(c));
+//         ss << col_name << "=" << TruncateValueForLog(materialized_rows[r][c].ToString());
+//       }
+//       if (materialized_rows[r].size() > col_limit) {
+//         ss << ",...";
+//       }
+//       ss << "}";
+//     }
+//     return ss.str();
+//   }
+
+//   const auto proj_map = exec_result.BuildProjectionMap();
+//   const size_t row_limit = std::min(max_rows, exec_result.result_rows.size());
+//   const size_t col_limit = std::min(max_cols, exec_result.column_names.size());
+//   for (size_t r = 0; r < row_limit; ++r) {
+//     ss << " sample_row" << r << "={";
+//     for (size_t c = 0; c < col_limit; ++c) {
+//       if (c > 0) ss << ",";
+//       ss << exec_result.column_names[c] << "="
+//          << TruncateValueForLog(exec_result.GetProjectedValue(exec_result.result_rows[r], c, proj_map).ToString());
+//     }
+//     if (exec_result.column_names.size() > col_limit) {
+//       ss << ",...";
+//     }
+//     ss << "}";
+//   }
+//   return ss.str();
+// }
+
+std::string ToLowerCopy(const std::string &s) {
+  std::string out = s;
+  std::transform(out.begin(), out.end(), out.begin(), [](unsigned char c) {
+    return static_cast<char>(std::tolower(c));
+  });
+  return out;
+}
+
+bool ContainsCaseInsensitive(const std::string &haystack, const std::string &needle) {
+  if (needle.empty()) return true;
+  return ToLowerCopy(haystack).find(ToLowerCopy(needle)) != std::string::npos;
+}
+
+std::string EscapeSqlString(const std::string &in) {
+  std::string out;
+  out.reserve(in.size() + 8);
+  for (char c : in) {
+    if (c == '\'') out += "''";
+    else out.push_back(c);
+  }
+  return out;
+}
+
+// std::string EncodeBytesAsHex(const std::string &bytes) {
+//   return BytesToHex(bytes, bytes.size());
+// }
+
+// bool IsIdentChar(char c) {
+//   return std::isalnum(static_cast<unsigned char>(c)) || c == '_';
+// }
+
+// std::string ReplaceIdentifierToken(const std::string &sql,
+//                                    const std::string &ident,
+//                                    const std::string &replacement) {
+//   if (ident.empty()) return sql;
+//   std::string out;
+//   out.reserve(sql.size() + 32);
+//   size_t i = 0;
+//   while (i < sql.size()) {
+//     if (i + ident.size() <= sql.size() &&
+//         sql.compare(i, ident.size(), ident) == 0) {
+//       char prev = (i == 0) ? '\0' : sql[i - 1];
+//       char next = (i + ident.size() < sql.size()) ? sql[i + ident.size()] : '\0';
+//       if (!IsIdentChar(prev) && !IsIdentChar(next)) {
+//         out += replacement;
+//         i += ident.size();
+//         continue;
+//       }
+//     }
+//     out.push_back(sql[i]);
+//     ++i;
+//   }
+//   return out;
+// }
+
+// std::string RewriteQueryWithTempTables(
+//     const std::string &query,
+//     const std::unordered_map<std::string, std::string> &table_to_temp) {
+//   std::string rewritten = query;
+//   for (const auto &entry : table_to_temp) {
+//     rewritten = ReplaceIdentifierToken(rewritten, entry.first, entry.second);
+//   }
+//   return rewritten;
+// }
+
+// bool ReadSetContainsTimestamp(const proto::ReadSet *query_read_set,
+//                               const Timestamp &version_ts) {
+//   if (query_read_set == nullptr) {
+//     return false;
+//   }
+
+//   for (const auto &read_msg : query_read_set->read_set()) {
+//     if (!read_msg.has_readtime()) {
+//       continue;
+//     }
+//     if (read_msg.readtime().timestamp() == version_ts.getTimestamp() &&
+//         read_msg.readtime().id() == version_ts.getID()) {
+//       return true;
+//     }
+//   }
+//   return false;
+// }
 
 }
 
@@ -153,11 +335,369 @@ void ShardedTableStore::ExecRaw(const std::string &sql_statement, bool skip_cach
   RecordQueryProfile("ExecRaw", sql_statement, elapsed_us);
 }
 
+void ShardedTableStore::SetRoutingContext(Partitioner *partitioner,
+                                          uint64_t num_shards,
+                                          uint64_t num_groups) {
+  pipeline_ = std::make_unique<sharddb::pipeline::ExecutionPipeline>(
+      catalog_.get(),
+      query_params ? query_params->leftProbeThreshold : 512,
+      partitioner,
+      num_shards,
+      num_groups);
+}
+
+std::vector<std::tuple<uint64_t, std::string, std::string>> ShardedTableStore::DecomposeIntoShardSubqueries(
+    const std::string &query_statement,
+    uint64_t local_group,
+    bool &only_stitch,
+    const std::vector<uint64_t> &initial_target_groups) {
+  std::vector<std::tuple<uint64_t, std::string, std::string>> out;
+  if (!pipeline_) {
+    return out;
+  }
+  // const bool has_in_predicate = ContainsCaseInsensitive(query_statement, " in (");
+  // if (has_in_predicate) {
+  //   Debug("[Sharded Parse Debug] DecomposeIntoShardSubqueries called with IN predicate. local_group=%lu sql=\"%s\"",
+  //           local_group,
+  //           TruncateQueryForLog(query_statement).c_str());
+  // }
+  auto fragments = pipeline_->DecomposeIntoShardSubqueries(
+      query_statement, local_group, only_stitch, initial_target_groups);
+  out.reserve(fragments.size());
+  // Debug("Fragments size is %lu", fragments.size());
+  for (const auto &fragment : fragments) {
+    // Debug("Query %s added to shard subquery fragment for group %lu", fragment.sql.c_str(), fragment.target_group);
+    out.emplace_back(fragment.target_group, fragment.table_name, fragment.sql);
+  }
+  // if (has_in_predicate) {
+  //   Debug("[Sharded Parse Debug] IN predicate decompose produced %zu fragment(s)", out.size());
+  //   for (size_t i = 0; i < out.size() && i < 6; ++i) {
+  //     Debug("[Sharded Parse Debug] fragment[%zu]: target_group=%lu table=%s sql=\"%s\"",
+  //             i,
+  //             std::get<0>(out[i]),
+  //             std::get<1>(out[i]).c_str(),
+  //             TruncateQueryForLog(std::get<2>(out[i])).c_str());
+  //   }
+  // }
+  return out;
+}
+
+std::vector<std::pair<std::string, std::string>> ShardedTableStore::ExtractJoinEqualityPairs(
+    const std::string &query_statement,
+    uint64_t local_group) {
+  if (!pipeline_) {
+    return {};
+  }
+  return pipeline_->ExtractJoinEqualityPairs(query_statement, local_group);
+}
+
+bool ShardedTableStore::MergeShardResultsAndReExecute(
+    const std::string &original_query,
+    const std::unordered_map<std::string, std::vector<std::string>> &table_payloads,
+    const Timestamp &query_ts,
+    std::string &merged_result, 
+    std::shared_ptr<sharddb::pipeline::ExecutionPipeline> pipeline) {
+  if (table_payloads.empty()) {
+    Warning("table payloads is empty");
+    return false;
+  }
+
+  std::shared_ptr<sharddb::pipeline::ExecutionPipeline> active_pipeline = nullptr;
+  std::shared_ptr<sharddb::catalog::Catalog> active_catalog = nullptr;
+
+  if (!pipeline) {
+      std::unordered_set<std::string> tables;
+
+      for (const auto &entry : table_payloads) {
+          tables.insert(entry.first);
+      }
+      
+      auto pipelineInfo = CreateTempPipelineWithTables(tables);
+
+      active_catalog = pipelineInfo.first;
+      active_pipeline = pipelineInfo.second;
+  } else {
+      active_pipeline = pipeline;
+  }
+
+  // auto tmp_catalog = std::make_unique<sharddb::catalog::Catalog>();
+  const uint64_t start_merge = NowMonotonicMicrosInterface();
+
+  Debug("[Sharded Merge Debug] Starting merge+reexec. original_sql=\"%s\" input_payloads=%zu",
+          TruncateQueryForLog(original_query).c_str(),
+          table_payloads.size());
+
+  for (const auto &entry : table_payloads) {
+    const std::string &table_name = entry.first;
+    for (const std::string &payload : entry.second) {
+      if (table_name.empty() || payload.empty()) {
+        Warning("[Sharded Merge Debug] Invalid table payload entry. table=\"%s\" payload_empty=%d",
+                table_name.c_str(),
+                payload.empty() ? 1 : 0);
+        return false;
+      }
+
+      // Debug("[Sharded Merge Debug] Input payload for table=%s %s",
+      //         table_name.c_str(),
+      //         SummarizeSerializedSqlResultForLog(payload).c_str());
+
+      SQLResult parsed;
+
+      if (!parsed.ParseFromString(payload)) {
+        Warning("[Sharded Merge Debug] Failed to parse serialized payload for table=%s",
+                table_name.c_str());
+        return false;
+      }
+
+      if (parsed.column_names_size() == 0) {
+        Debug("[Sharded Merge Debug] Skipping table=%s due to empty column list", table_name.c_str());
+        continue;
+      }
+
+      // size_t inserted_rows = 0;
+      // size_t duplicate_pk_rows = 0;
+      if(parsed.rows().size() > 100) {
+        Warning("parsed rows size is %lu for table %s", parsed.rows().size(), table_name.c_str());
+      }
+
+      for (const auto &row : parsed.rows()) {
+        std::string dml = "INSERT INTO " + table_name + " VALUES (";
+        for (int i = 0; i < row.fields_size(); ++i) {
+          if (i > 0) dml += ", ";
+          dml += "'" + EscapeSqlString(row.fields(i).data()) + "'";
+        }
+        dml += ");";
+
+        const uint64_t source_txn_ts = row.has_source_txn_timestamp()
+          ? row.source_txn_timestamp()
+          : query_ts.getTimestamp();
+        const uint32_t source_txn_id = row.has_source_txn_id()
+          ? static_cast<uint32_t>(row.source_txn_id())
+          : static_cast<uint32_t>(query_ts.getID());
+        const std::string source_txn_digest = row.has_source_txn_digest()
+            ? row.source_txn_digest()
+            : "";
+        const bool source_txn_committed = row.has_source_txn_committed()
+            ? row.source_txn_committed()
+            : true;
+        // if(!row.has_source_txn_timestamp() || !row.has_source_txn_id() || (!row.has_source_txn_digest() && !row.has_source_txn_committed())) {
+        //   Warning("has source ts %i has source id %i has source digest %i",
+        //     row.has_source_txn_timestamp(), row.has_source_txn_id(), (row.has_source_txn_digest() || row.has_source_txn_committed()));
+        //   Warning("Query is %s", original_query.c_str());
+        // }
+        try {
+        // Preserve source txn metadata in row-version fields so merged
+        // snapshot extraction can reuse standard row metadata.
+          active_pipeline->ExecuteQuery(dml,
+            query_ts.getTimestamp(), query_ts.getID(), true, false, "", false, false);
+          // inserted_rows++;
+        } catch (const std::exception &e) {
+          const std::string msg = e.what();
+          const bool duplicate_pk =
+              ContainsCaseInsensitive(msg, "duplicate") ||
+              ContainsCaseInsensitive(msg, "primary key") ||
+              ContainsCaseInsensitive(msg, "unique");
+          if (!duplicate_pk) {
+            Warning("[Sharded Merge Debug] Temp table insert failed: table=%s sql=\"%s\" err=\"%s\"",
+                    table_name.c_str(),
+                    TruncateQueryForLog(dml).c_str(),
+                    TruncateQueryForLog(msg).c_str());
+            return false;
+          }
+        }
+      }
+    }
+  }
+
+  // if (tables_created.empty()) {
+  //   Warning("no tables created in merge");
+  //   return false;
+  // }
+  const int64_t finish_prep = NowMonotonicMicrosInterface();
+  auto duration1 = finish_prep - start_merge;
+  if(duration1 > 1000) {
+    Warning("[Sharded Merge Debug] Starting merge+reexec. original_sql=\"%s\" input_payloads=%zu",
+          TruncateQueryForLog(original_query).c_str(),
+          table_payloads.size());
+    Warning("Duration for create table and merge is %lu", duration1);
+  }
+
+  // const std::string rewritten = RewriteQueryWithTempTables(original_query, table_to_temp);
+    Debug("[Sharded Merge Debug] Merge SQL=\"%s\"",
+      TruncateQueryForLog(original_query).c_str());
+  auto final_result = active_pipeline->ExecuteQuery(
+      original_query,
+      query_ts.getTimestamp(),
+      static_cast<uint32_t>(query_ts.getID()), true, false, "", false, false);
+  if (final_result.IsError()) {
+      Warning("[Sharded Merge Debug] Re-exec failed. status=%s",
+        final_result.status.Message().c_str());
+    return false;
+  }
+
+    // Debug("[Sharded Merge Debug] Re-exec result summary: %s",
+    //   SummarizeExecutionResultForLog(final_result).c_str());
+  const int64_t transform_start = NowMonotonicMicrosInterface();
+  auto duration2 = transform_start - finish_prep;
+  if(duration2 > 1000) {
+    Warning("merge execute result took %lu time for query %s", duration2, original_query.c_str());
+  }
+  merged_result = TransformResult(final_result);
+  auto duration3 = NowMonotonicMicrosInterface() - transform_start;
+  if(duration3 > 1000) {
+    Warning("Transform result took %lu time", duration3);
+  }
+  // if (merged_row_digests != nullptr) {
+  //   merged_row_digests->clear();
+  //   std::unordered_set<std::string> seen;
+
+  //   //TODO: For the snapshot rows, I should indicate which results come from the replica itself and which come from other shards, then handle it respectively in snapshot_mgr.cc at the client side.
+  //   // Currently all txn digests are coming from the coordinator shard, which runs into issues when running sync and the replica doesn't have the txns (on the optimistic path)
+  //   // Would have to materialize txns in snapshot from other shards.
+  //   for (const auto &src : final_result.snapshot_source_rows) {
+  //     if (src.table == nullptr || src.primary_key.empty()) {
+  //       continue;
+  //     }
+
+  //     auto temp_row = src.table->LookupByKey(
+  //         src.primary_key,
+  //         sharddb::VersionId(query_ts.getTimestamp(), query_ts.getID()),
+  //         true);
+  //     if (!temp_row) {
+  //       continue;
+  //     }
+
+  //     const std::string txn_digest = temp_row->GetTxnDigest();
+  //     if (txn_digest.empty()) {
+  //       continue;
+  //     }
+
+  //     const Timestamp &row_ts = temp_row->GetVersionTimestamp();
+  //     const uint64_t txn_ts = row_ts.getTimestamp();
+  //     const uint64_t txn_id = row_ts.getID();
+  //     const bool committed = temp_row->IsCommitted();
+  //     const std::string txn_digest_hex = EncodeBytesAsHex(txn_digest);
+
+  //     const std::string dedup_key = txn_digest_hex + "|" + std::to_string(txn_ts) + "|" +
+  //         std::to_string(txn_id) + "|" + (committed ? "1" : "0");
+  //     if (!seen.insert(dedup_key).second) {
+  //       continue;
+  //     }
+
+  //     merged_row_digests->push_back(MergedRowSnapshotDigest{txn_digest, txn_ts, txn_id, committed});
+  //     if (snapshot_mgr != nullptr) {
+  //       snapshot_mgr->AddToLocalSnapshot(txn_digest, txn_ts, txn_id, committed);
+  //     }
+  //   }
+
+  //   Debug("[Sharded Merge Debug] Collected merged-row snapshot digests: count=%zu",
+  //           merged_row_digests->size());
+  // }
+
+    // Debug("[Sharded Merge Debug] Serialized merged result summary: %s",
+    //   SummarizeSerializedSqlResultForLog(merged_result).c_str());
+  return true;
+}
+
+std::pair<std::shared_ptr<sharddb::catalog::Catalog>, std::shared_ptr<sharddb::pipeline::ExecutionPipeline>>
+   ShardedTableStore::CreateTempPipelineWithTables(const std::unordered_set<std::string> &table_names) {
+  auto tmp_catalog = std::make_shared<sharddb::catalog::Catalog>();
+  auto tmp_pipeline = std::make_shared<sharddb::pipeline::ExecutionPipeline>(
+      tmp_catalog.get(),
+      query_params ? query_params->leftProbeThreshold : 512);
+
+  if (!catalog_) {
+    return {std::move(tmp_catalog), std::move(tmp_pipeline)};
+  }
+
+  for (const std::string &table_name : table_names) {
+    auto *source_entry = catalog_->GetTable(table_name);
+    if (!source_entry || !source_entry->GetSchema()) {
+      continue;
+    }
+
+    const auto *source_schema = source_entry->GetSchema();
+    const auto &columns = source_schema->GetColumns();
+    const auto &pk_cols = source_entry->GetPrimaryKeyColumns();
+
+    std::string ddl = "CREATE TABLE " + table_name + "(";
+    for (size_t i = 0; i < columns.size(); ++i) {
+      if (i > 0) ddl += ", ";
+      ddl += columns[i].name + " TEXT";
+    }
+
+    std::vector<std::string> valid_pk_cols;
+    for (uint32_t pk_idx : pk_cols) {
+      if (pk_idx < columns.size()) {
+        valid_pk_cols.push_back(columns[pk_idx].name);
+      }
+    }
+
+    if (!valid_pk_cols.empty()) {
+      ddl += ", PRIMARY KEY (";
+      for (size_t i = 0; i < valid_pk_cols.size(); ++i) {
+        if (i > 0) ddl += ", ";
+        ddl += valid_pk_cols[i];
+      }
+      ddl += ")";
+    }
+    ddl += ");";
+
+    tmp_pipeline->ExecuteQuery(ddl, 1, 0, true, false, "", false, false);
+    Debug("[Sharded Merge Debug] Created temp table: source_table=%s ddl=\"%s\"",
+            table_name.c_str(), ddl.c_str());
+  }
+
+  return std::make_pair(std::move(tmp_catalog), std::move(tmp_pipeline));
+}
+
+bool ShardedTableStore::GetProbeableLookupColumns(const std::string &table_name,
+                                                  std::vector<std::string> &columns_out) {
+  columns_out.clear();
+  if (!catalog_) {
+    return false;
+  }
+
+  auto *entry = catalog_->GetTable(table_name);
+  if (!entry || !entry->GetSchema()) {
+    return false;
+  }
+
+  std::set<std::string> cols;
+  const auto *schema = entry->GetSchema();
+  for (uint32_t pk_col : entry->GetPrimaryKeyColumns()) {
+    if (pk_col < schema->GetColumnCount()) {
+      cols.insert(schema->GetColumnName(static_cast<int>(pk_col)));
+    }
+  }
+
+  for (const auto &idx_entry : entry->GetAllIndexes()) {
+    const auto &idx_cols = idx_entry.second->GetIndexedColumns();
+    if (idx_cols.size() != 1) {
+      continue;
+    }
+    uint32_t c = idx_cols.front();
+    if (c < schema->GetColumnCount()) {
+      cols.insert(schema->GetColumnName(static_cast<int>(c)));
+    }
+  }
+
+  columns_out.assign(cols.begin(), cols.end());
+  return !columns_out.empty();
+}
+
 std::string ShardedTableStore::ExecReadQuery(const std::string &query_statement, 
                                              const Timestamp &ts, 
                                              QueryReadSetMgr &readSetMgr) {
   Debug("ExecReadQuery: %s. TS: [%lu:%lu]", query_statement.c_str(), 
         ts.getTimestamp(), ts.getID());
+  // const bool has_in_predicate = ContainsCaseInsensitive(query_statement, " in (");
+  // if (has_in_predicate) {
+  //   Debug("[Sharded Parse Debug] ExecReadQuery received IN predicate SQL. ts=[%lu:%lu] sql=\"%s\"",
+  //           ts.getTimestamp(),
+  //           ts.getID(),
+  //           TruncateQueryForLog(query_statement).c_str());
+  // }
   auto profile_start = std::chrono::steady_clock::now();
   
   try {
@@ -168,6 +708,11 @@ std::string ShardedTableStore::ExecReadQuery(const std::string &query_statement,
     if (exec_result.IsError()) {
       Panic("Query execution failed: %s", exec_result.status.Message().c_str());
     }
+
+    // if (has_in_predicate) {
+    //   Debug("[Sharded Parse Debug] ExecReadQuery IN predicate execution succeeded. rows=%zu",
+    //           exec_result.result_rows.size());
+    // }
     
     // Transform result to protobuf format
     Debug("read query exec result size: %lu", exec_result.result_rows.size());
@@ -299,6 +844,7 @@ bool ShardedTableStore::ApplyTableWrite(const std::string &table_name,
   //(Currently, it is being set right after ApplyTableWrite() returns)
   int core = sched_getcpu();
   Debug("Begin writeLat on core: %d", core);
+  const uint64_t begin_write = NowMonotonicMicrosInterface();
   Latency_Start(&writeLats[core]);
 
   if (commit_or_prepare) { //TODO: Disable this check if validate proofs/sign messages is off.
@@ -331,8 +877,8 @@ bool ShardedTableStore::ApplyTableWrite(const std::string &table_name,
     auto statement_profile_start = std::chrono::steady_clock::now();
 
     //Notice("Write statement: %s", write_statement.substr(0, 1000).c_str());
-    Debug("Write statement: %s", write_statement.substr(0, 1000).c_str());
-    Debug("Txn %s is trying to %s with TS[%lu:%lu]", BytesToHex(txn_digest, 16).c_str(), commit_or_prepare? "commit" : "prepare" , ts.getTimestamp(), ts.getID());
+    // Warning("Write statement: %s", write_statement.substr(0, 1000).c_str());
+    Debug("Txn %s is trying to %s with TS[%lu:%lu] for query %s", BytesToHex(txn_digest, 16).c_str(), commit_or_prepare? "commit" : "prepare" , ts.getTimestamp(), ts.getID(), write_statement.substr(0, 1000).c_str());
     // counter_.store(1); // SetTrafficCopCounter();
     /*auto status = traffic_cop_.ExecuteWriteStatement(statement, param_values, unnamed, result_format, result, ts, txn_dig,commit_proof, commit_or_prepare, t_id);*/
 
@@ -403,6 +949,17 @@ bool ShardedTableStore::ApplyTableWrite(const std::string &table_name,
   // Debug("getCPU says on core: %d", sched_getcpu());
   // UW_ASSERT(core == sched_getcpu());
   Latency_End(&writeLats[core]);
+  auto duration = NowMonotonicMicrosInterface() - begin_write;
+  if(duration > profiling_slow_query_threshold_us_) {
+    Warning("write or delete statements took %lu time", duration);
+    for (auto &write_statement : write_statements) {
+      Warning("Write statement is %s", write_statement.c_str());
+    }
+    for (auto &delete_statement : delete_statements) {
+      Warning("Delete statement is %s", delete_statement.c_str());
+    }
+
+  }
 
   return this_shard_has_writes;
 }
@@ -629,6 +1186,7 @@ void ShardedTableStore::PurgeTableWrite(const std::string &table_name, const Tab
 
   int core = sched_getcpu();
   Debug("Begin writeLat on core: %d", core);
+  const uint64_t begin_purge = NowMonotonicMicrosInterface();
   Latency_Start(&writeLats[core]);
 
   // Purge statement is a "special" INSERT statement executed with undo_delete=true.
@@ -655,7 +1213,7 @@ void ShardedTableStore::PurgeTableWrite(const std::string &table_name, const Tab
   for(auto &purge_statement : purge_statements) {
     auto statement_profile_start = std::chrono::steady_clock::now();
 
-    Debug("Purge statement: %s", purge_statement.c_str());
+    Debug("Txn %s is trying to purge with TS[%lu:%lu] for query %s", BytesToHex(txn_digest, 16).c_str(), ts.getTimestamp(), ts.getID(), purge_statement.substr(0, 1000).c_str());
 
     try {
       // Execute the INSERT statement with undo_delete=true (purge mode).
@@ -685,6 +1243,13 @@ void ShardedTableStore::PurgeTableWrite(const std::string &table_name, const Tab
 
   Debug("End writeLat on core: %d", core);
   Latency_End(&writeLats[core]);
+  auto duration = NowMonotonicMicrosInterface() - begin_purge;
+  if(duration > profiling_slow_query_threshold_us_) {
+    Warning("Purge queries took %lu time", duration);
+    for(auto &purge_statement : purge_statements) {
+      Warning("slow purge statement %s", purge_statement.c_str());
+    }
+  }
 }
 
 //Partially execute a read query statement (reconnaissance execution) and return the snapshot state (managed by ssMgr)
@@ -821,5 +1386,113 @@ std::string ShardedTableStore::ExecReadQueryOnMaterializedSnapshot(const std::st
   return result;
 }
 
+bool ShardedTableStore::MergeJoinPayloads(
+    const std::string &original_query,
+    const std::unordered_map<std::string, std::vector<std::string>> &table_payloads,
+    std::string &merged_result) {
+
+  // Parse the query
+  sharddb::parser::SQLParserAdapter parser;
+  auto parsed_query = parser.Parse(original_query);
+  if (!parsed_query || !parsed_query->isValid() || parsed_query->getStatements().empty()) {
+      return false;
+  }
+  
+  const hsql::SQLStatement* stmt = parsed_query->getStatement(0);
+  if (stmt->type() != hsql::kStmtSelect) {
+      return false;
+  }
+  
+  const hsql::SelectStatement* select_stmt = static_cast<const hsql::SelectStatement*>(stmt);
+  std::vector<std::string> requested_cols;
+  bool is_star = false;
+  for (hsql::Expr* expr : *select_stmt->selectList) {
+      if (expr->type == hsql::kExprStar) {
+          is_star = true;
+          break;
+      } else if (expr->type == hsql::kExprColumnRef) {
+          requested_cols.push_back(expr->name);
+      }
+  }
+
+  std::vector<SQLResult> parsed_payloads;
+  for (const auto& payload_pair : table_payloads) {
+      for (const std::string &payload : payload_pair.second) {
+          if (payload.empty()) continue;
+          SQLResult parsed;
+          if (parsed.ParseFromString(payload)) {
+              parsed_payloads.push_back(parsed);
+          }
+      }
+  }
+
+  if (parsed_payloads.empty()) return false;
+
+  size_t max_rows = 0;
+  for (const auto& parsed : parsed_payloads) {
+      if (static_cast<size_t>(parsed.rows_size()) > max_rows) {
+          max_rows = parsed.rows_size();
+      }
+  }
+  // Validate row alignment assumptions.
+  for (const auto& parsed : parsed_payloads) {
+      size_t rows = static_cast<size_t>(parsed.rows_size());
+
+      if(!(rows == 1 || rows == max_rows || rows == 0)) {
+        return false;
+      }
+  }
+
+  SQLResult final_result;
+  std::vector<std::pair<int, int>> projected_indices;
+  
+  for (size_t p = 0; p < parsed_payloads.size(); ++p) {
+      const auto& parsed = parsed_payloads[p];
+      for (int c = 0; c < parsed.column_names_size(); ++c) {
+          std::string col_name = parsed.column_names(c);
+          
+          bool include = false;
+          if (is_star) {
+              include = true;
+          } else {
+              std::string base_name = col_name;
+              size_t dot_pos = base_name.find('.');
+              if (dot_pos != std::string::npos) {
+                  base_name = base_name.substr(dot_pos + 1);
+              }
+              for (const auto& req : requested_cols) {
+                  if (req == base_name || req == col_name) {
+                      include = true;
+                      break;
+                  }
+              }
+          }
+          
+          if (include) {
+              projected_indices.push_back({p, c});
+              final_result.add_column_names(col_name);
+          }
+      }
+  }
+
+  for (size_t r = 0; r < max_rows; ++r) {
+      Row* new_row = final_result.add_rows();
+      for (const auto& loc : projected_indices) {
+          const auto& parsed = parsed_payloads[loc.first];
+          if (r < static_cast<size_t>(parsed.rows_size())) {
+              new_row->add_fields()->CopyFrom(parsed.rows(r).fields(loc.second));
+          } else {
+              if (parsed.rows_size() > 0) {
+                 new_row->add_fields()->CopyFrom(parsed.rows(0).fields(loc.second));
+              } else {
+                 new_row->add_fields()->set_data("");
+              }
+          }
+      }
+  }
+
+  merged_result = final_result.SerializeAsString();
+  return true;
+}
 
 }  // namespace pequinstore

@@ -3,7 +3,7 @@ d := $(dir $(lastword $(MAKEFILE_LIST)))
 SRCS += $(addprefix $(d), client.cc shardclient.cc server.cc server_fallback.cc servertools.cc concurrencycontrol.cc store.cc common.cc \
 		phase1validator.cc localbatchsigner.cc sharedbatchsigner.cc \
 		basicverifier.cc localbatchverifier.cc sharedbatchverifier.cc \
-		querysync-server.cc querysync-servertools.cc querysync-tests.cc querysync-client.cc queryexec.cc checkpointing.cc snapshot_mgr.cc sql_interpreter.cc \
+		querysync-server.cc querysync-servertools.cc shardquery-merge.cc querysync-utils.cc querysync-tests.cc querysync-client.cc queryexec.cc checkpointing.cc snapshot_mgr.cc sql_interpreter.cc \
 		concurrencycontrol_semantic.cc)
 
 PROTOS += $(addprefix $(d), pequin-proto.proto)
@@ -26,7 +26,7 @@ LIB-sharded-query := $(LIB-sharded-query-catalog) $(LIB-sharded-query-common) $(
 	$(LIB-sharded-query-translator) $(LIB-sharded-query-type) $(LIB-sharded-query-util) \
 	$(LIB-sharded-query-sqlparser)
 
-LIB-pequin-store := $(o)server.o $(o)server_fallback.o $(o)servertools.o $(o)querysync-server.o $(o)querysync-servertools.o $(o)querysync-tests.o \
+LIB-pequin-store := $(o)server.o $(o)server_fallback.o $(o)servertools.o $(o)querysync-server.o $(o)querysync-utils.o $(o)querysync-servertools.o $(o)shardquery-merge.o $(o)querysync-tests.o \
 	$(o)concurrencycontrol.o $(o)concurrencycontrol_semantic.o $(LIB-latency) \
 	$(o)pequin-proto.o $(o)query-proto.o $(LIB-pequin-common) $(LIB-crypto) $(LIB-batched-sigs) $(LIB-bft-tapir-config) \
 	$(LIB-configuration) $(LIB-store-common) $(LIB-transport) $(o)phase1validator.o \

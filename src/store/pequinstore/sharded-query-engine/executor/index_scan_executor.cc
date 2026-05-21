@@ -509,6 +509,17 @@ ExecutionResult IndexScanExecutor::Execute(const QueryContext& context) {
     Debug("CollectRows selected %zu row(s) from %zu candidate PK(s)",
       matching_rows.size(), primary_keys.size());
 
+  std::sort(matching_rows.begin(), matching_rows.end(),
+    [&pk_columns](const std::shared_ptr<const storage::Row>& a, const std::shared_ptr<const storage::Row>& b) {
+      for (uint32_t col : pk_columns) {
+        auto val_a = a->GetValue(col);
+        auto val_b = b->GetValue(col);
+        if (val_a.CompareLessThan(val_b) == sharddb::CmpBool::CmpTrue) return true;
+        if (val_b.CompareLessThan(val_a) == sharddb::CmpBool::CmpTrue) return false;
+      }
+      return false;
+    });
+
   auto result = ExecutionResult::SelectSuccessFromRows(
       std::move(matching_rows), std::move(column_names), schema);
   if (context.CollectSnapshotSources()) {
@@ -638,9 +649,7 @@ void IndexScanExecutor::CollectRows(
               if (query_read_set_mgr) {
                 std::string encoded = EncodeRowPK(row.get(), table_name, pk_columns);
                 query_read_set_mgr->AddToReadSet(std::move(encoded), row_time);
-                if (!txn_digest.empty()) {
-                  query_read_set_mgr->AddToDepSet(txn_digest, row_time);
-                }
+                query_read_set_mgr->AddToDepSet(txn_digest, row_time);
               }
               out_rows.push_back(std::move(row));
             }
@@ -691,6 +700,8 @@ void IndexScanExecutor::CollectRows(
             query_read_set_mgr->AddToReadSet(std::move(encoded), row_time);
             if (!row->IsCommitted() && !row->GetTxnDigest().empty()) {
               query_read_set_mgr->AddToDepSet(row->GetTxnDigest(), row_time);
+            } else if(!row->IsCommitted()) {
+              Panic("row is not committed & no txn digest");
             }
           }
           out_rows.push_back(std::move(row));
@@ -723,6 +734,8 @@ void IndexScanExecutor::CollectRows(
       query_read_set_mgr->AddToReadSet(std::move(encoded), row_time);
       if (!row->IsCommitted() && !row->GetTxnDigest().empty()) {
         query_read_set_mgr->AddToDepSet(row->GetTxnDigest(), row_time);
+      } else if(!row->IsCommitted()) {
+        Panic("row is not committed & no txn digest");
       }
     }
 

@@ -188,6 +188,12 @@ class SQLTransformer {
 
         bool InterpretQueryRange(const std::string &_query, std::string &table_name, std::vector<std::string> &p_col_values, bool relax = false);
         bool IsPoint(const std::string &_query, const std::string &table_name, bool relax = false) const; //Use this if we don't need the p_col_values.
+        bool GetQueryTables(const std::string &_query, std::vector<std::string> &table_names) const;
+
+        // For implicit joins (FROM t1, t2, ...), add reflexive predicates such
+        // as "t1.pk = t1.pk" to help planner behavior on join-heavy workloads.
+        // Returns the original query unchanged when no rewrite is needed.
+        std::string NormalizeReadQuery(const std::string &_query) const;
 
         std::string GenerateLoadStatement(const std::string &table_name, const std::vector<std::vector<std::string>> &row_segment, int segment_no = 1);
         std::vector<std::string> GenerateLoadStatementsSingleRow(const std::string &table_name, const std::vector<std::vector<std::string>> &row_segment, int segment_no = 1);
@@ -252,6 +258,13 @@ class SQLTransformer {
             void GetNextOperator(std::string_view &cond_statement, size_t &op_pos, size_t &op_pos_post, op_t &op_type) const;
             bool MergeColConditions(op_t &op_type, std::map<std::string, std::string> &l_p_col_value, std::map<std::string, std::string> &r_p_col_value) const;
         bool CheckColConditionsDumb(std::string_view &cond_statement, const ColRegistry &col_registry, std::map<std::string, std::string> &p_col_value);
+
+        struct ParsedFromTable {
+            std::string table_name;
+            std::string alias;
+        };
+        bool ParseFromTables(const std::string &_query, std::vector<ParsedFromTable> &tables,
+                             bool &has_explicit_join, size_t &where_pos) const;
 
         //Pred evaluator
         bool EvalCond(size_t &end, std::string_view cond_statement, const ColRegistry &col_registry, const RowUpdates &row) const ;

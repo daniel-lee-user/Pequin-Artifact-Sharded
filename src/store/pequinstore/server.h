@@ -68,9 +68,17 @@
 
 //#include "lib/threadpool.cc"
 
+namespace sharddb {
+namespace catalog { class Catalog; }
+namespace pipeline { class ExecutionPipeline; }
+namespace executor { class ExecutionResult; }
+}
+
 namespace pequinstore {
 
 class ServerTest;
+
+const uint64_t kShardedProfilingFrequency = 1000;
 
 enum OCCType {
   MVTSO = 0,
@@ -110,6 +118,7 @@ void PrintRcvCount();
 void ParseProto(::google::protobuf::Message *msg, std::string &data);
 
 //static bool param_parallelOCC = true;
+
 
 class Server : public TransportReceiver, public ::Server, public PingServer {
  public:
@@ -256,7 +265,7 @@ class Server : public TransportReceiver, public ::Server, public PingServer {
 
   //Query handler functions
   void ManageDispatchQuery(const TransportAddress &remote, const std::string &data);
-  void HandleQuery(const TransportAddress &remote, proto::QueryRequest &msg);
+  void HandleQuery(const TransportAddress &remote, proto::QueryRequest &msg, bool from_replica = false);
 
   void ManageDispatchSync(const TransportAddress &remote, const std::string &data);
   void HandleSync(const TransportAddress &remote, proto::SyncClientProposal &msg);
@@ -266,9 +275,23 @@ class Server : public TransportReceiver, public ::Server, public PingServer {
 
   void ManageDispatchSupplyTx(const TransportAddress &remote, const std::string &data);
   void HandleSupplyTx(const TransportAddress &remote, proto::SupplyMissingTxns &msg);
+
+  void ManageDispatchShardedQueryResultData(const TransportAddress &remote, const std::string &data);
+  void HandleShardedQueryResultData(const TransportAddress &remote, proto::ShardedQueryResultData &msg);
   
+  void ManageDispatchShardedQueryRequest(const TransportAddress &remote, const std::string &data);
+  void HandleShardedQueryRequest(const TransportAddress &remote, proto::ShardedQueryRequest &msg);
 
+  void ManageDispatchShardedHashedResult(const TransportAddress &remote, const std::string &data);
+  void HandleShardedHashedResult(const TransportAddress &remote, proto::ShardedHashedResult &msg);
 
+  void ManageDispatchShardedQueryResultFetchRequest(const TransportAddress &remote, const std::string &data);
+  void HandleShardedQueryResultFetchRequest(const TransportAddress &remote, proto::ShardedQueryResultFetchRequest &msg);
+
+  void ManageDispatchShardedQueryResultFetchResponse(const TransportAddress &remote, const std::string &data);
+  void HandleShardedQueryResultFetchResponse(const TransportAddress &remote, proto::ShardedQueryResultFetchResponse &msg);
+
+  
 ///////////////////////
 
     //Query helper functions:
@@ -279,26 +302,40 @@ class Server : public TransportReceiver, public ::Server, public PingServer {
     
     //QueryReadSetMgr lives in common.h
     //SnapshotMgr lives in Snapshot_mgr.cc
+    
+    
+
+    struct DeferredStruct {
+      std::vector<std::string> probe_cols;
+      std::unordered_map<std::string, std::unordered_set<std::string>> deferred_to_producer_cols;
+      std::vector<std::string> producer_candidates;
+    };
 
     struct QueryMetaData {
       QueryMetaData(const std::string &_query_cmd, const TimestampMessage &timestamp, const TransportAddress &remote, const uint64_t &req_id, 
-                    const uint64_t &query_seq_num, const uint64_t &client_id, const QueryParameters *query_params, const uint64_t &retry_version): 
+                    const uint64_t &query_seq_num, const uint64_t &client_id, const QueryParameters *query_params, const uint64_t &retry_version,
+                    const uint64_t primary_coord_group): 
          failure(false), retry_version(retry_version), waiting_sync(false), started_sync(false), has_result(false), 
          query_cmd(_query_cmd), ts(timestamp), original_client(remote.clone()), req_id(req_id), query_seq_num(query_seq_num), client_id(client_id), is_waiting(false),
-         snapshot_mgr(query_params), useOptimisticTxId(false), executed_query(false), merged_ss_msg(nullptr), designated_for_reply(false)
+         snapshot_mgr(query_params), useOptimisticTxId(false), executed_query(false), merged_ss_msg(nullptr), designated_for_reply(false), primary_coordinator_group(primary_coord_group)
       {
           //queryResult = new proto::QueryResult();
           queryResultReply = new proto::QueryResultReply(); //TODO: Replace with GetUnused.
           has_query = !query_cmd.empty();
 
       }
-       QueryMetaData(const uint64_t &query_seq_num, const uint64_t &client_id, const QueryParameters *query_params): 
+       QueryMetaData(const uint64_t &query_seq_num, const uint64_t &client_id, const QueryParameters *query_params, const int64_t primary_coord_group): 
           failure(false), retry_version(0UL), has_query(false), waiting_sync(false), started_sync(false), 
           has_result(false), query_seq_num(query_seq_num), client_id(client_id), is_waiting(false) ,
           snapshot_mgr(query_params), useOptimisticTxId(false), executed_query(false), original_client(nullptr), merged_ss_msg(nullptr), designated_for_reply(false)
       {
           //queryResult = new proto::QueryResult();
           queryResultReply = new proto::QueryResultReply(); //TODO: Replace with GetUnused.
+          if(primary_coord_group != -1) {
+            primary_coordinator_group = primary_coord_group;
+            fanout_is_decomposed = true; //implies fanout started & fanout decomposed
+            fanout_started = true;
+          }
       }
       ~QueryMetaData(){ 
         if(original_client != nullptr) delete original_client;
@@ -318,6 +355,60 @@ class Server : public TransportReceiver, public ::Server, public PingServer {
         is_waiting = false;
         started_sync = false;
         waiting_sync = false;
+        // fanout_started = false;
+        // fanout_is_decomposed = false;
+        // fanout_root_query_cmd.clear();
+        // fanout_local_table_name.clear();
+        // has_relay_fragment_id = false;
+        // relay_fragment_id = 0;
+        has_tentative_result = false;
+        local_fragment_payloads.clear();
+        // relay_query_id.clear();
+        // pending_remote_groups.clear();
+        // remote_result_payloads.clear();
+        // pending_remote_fragment_ids.clear();
+        // verified_remote_fragment_ids.clear();
+        // remote_fragment_payloads.clear();
+        // fanout_fragment_table_names.clear();
+        // remote_fragment_hashes.clear();
+        // remote_fragment_data_hashes.clear();
+        // remote_fragment_source_groups.clear();
+        // remote_fragment_source_replicas.clear();
+        // remote_fragment_matching_replicas.clear();
+        // remote_fragment_fetch_inflight.clear();
+        // remote_fragment_fetch_responses.clear();
+        // remote_result_read_sets.clear();
+        // remote_fragment_read_sets.clear();
+        // remote_result_snapshots.clear();
+        // remote_fragment_snapshots.clear();
+        // deferred_local_fragments.clear();
+        // client_query_verification.clear();
+        relay_data.clear();
+        sent_reply = false;
+        // profile_query_start_us = 0;
+        // profile_cross_shard = false;
+        // profile_split_start_us = 0;
+        // profile_split_end_us = 0;
+        // profile_split_decompose_start_us = 0;
+        // profile_split_decompose_end_us = 0;
+        // profile_split_fragment_build_start_us = 0;
+        // profile_split_fragment_build_end_us = 0;
+        // profile_split_local_fragment_exec_us = 0;
+        profile_split_dispatch_us = 0;
+        // profile_local_exec_start_us = 0;
+        // profile_local_exec_end_us = 0;
+        // profile_wait_remote_start_us = 0;
+        // profile_wait_remote_end_us = 0;
+        // profile_merge_start_us = 0;
+        // profile_merge_end_us = 0;
+        // profile_merge_payload_assemble_us = 0;
+        // profile_merge_exec_us = 0;
+        // profile_cache_start_us = 0;
+        // profile_cache_end_us = 0;
+        // profile_sign_start_us = 0;
+        // profile_sign_end_us = 0;
+        // profile_send_start_us = 0;
+        // profile_send_end_us = 0;
         if(merged_ss_msg != nullptr){
           delete merged_ss_msg; //Delete obsolete sync snapshot
           merged_ss_msg = nullptr;
@@ -376,6 +467,74 @@ class Server : public TransportReceiver, public ::Server, public PingServer {
       //proto::QueryResult *queryResult;   //Use this if we want to switch back to storing QueryResult and generate queryResultReply on demand. 
       std::string signature; //TODO: Possibly buffer sig itself.
 
+      // Coordinator fanout state.
+      std::string query_id;
+      uint64_t primary_coordinator_group = 0;
+      std::set<uint64_t> initial_target_groups;
+      bool fanout_started = false;
+      bool fanout_is_decomposed = false;
+      std::string fanout_root_query_cmd;
+      bool has_relay_fragment_id = false;
+      uint64_t relay_fragment_id = 0;
+      bool has_tentative_result = false;
+      bool sent_reply = false;
+      bool forwarded_og_query = false;
+      bool only_stitch = false;
+      uint64_t start_query = 0;
+      std::string relay_query_id;
+      // std::set<uint64_t> pending_remote_groups;
+      // std::map<uint64_t, std::string> remote_result_payloads;
+      std::unordered_set<uint64_t, proto::ReadSet> remote_result_read_sets;
+      // std::map<uint64_t, proto::LocalSnapshot> remote_result_snapshots;
+      std::unordered_set<uint64_t> pending_remote_fragment_ids;
+      std::unordered_set<uint64_t> pending_local_fragment_ids;
+      std::unordered_set<uint64_t> verified_remote_fragment_ids;
+      std::map<uint64_t, std::string> remote_fragment_payloads; // have payloads as map so they get processed deterministically
+      std::map<uint64_t, std::string> local_fragment_payloads;
+      std::unordered_map<uint64_t, std::string> local_fragment_table_names;
+      std::unordered_map<uint64_t, std::string> fanout_fragment_table_names;
+      std::unordered_map<uint64_t, proto::ReadSet> remote_fragment_read_sets;
+      // std::map<uint64_t, proto::LocalSnapshot> remote_fragment_snapshots;
+      std::unordered_map<uint64_t, std::string> remote_fragment_hashes;
+      std::unordered_map<uint64_t, std::string> remote_fragment_data_hashes;
+      std::unordered_map<uint64_t, uint64_t> remote_fragment_source_groups;
+      std::unordered_map<uint64_t, uint64_t> remote_fragment_source_replicas;
+      std::unordered_map<uint64_t, std::set<uint64_t>> remote_fragment_matching_replicas;
+      std::unordered_set<uint64_t> remote_fragment_fetch_inflight;
+      std::unordered_map<uint64_t, std::set<uint64_t>> remote_fragment_fetch_responses;
+      std::unordered_map<uint64_t, std::pair<proto::ShardedHashedResult, proto::ShardedQueryResultData>> relay_data;
+      std::unordered_set<uint64_t> client_query_verification;
+      std::vector<std::pair<std::string, std::string>> deferred_local_fragments;
+      std::vector<std::pair<std::string, std::string>> local_non_deferred_fragments;
+      std::unordered_map<uint64_t, DeferredStruct> deferred_probe_meta;
+      uint64_t this_local_fragment = 0;
+
+      // Query profiling state (monotonic microseconds).
+      // uint64_t profile_query_start_us = 0;
+      // bool profile_cross_shard = false;
+      // uint64_t profile_split_start_us = 0;
+      // uint64_t profile_split_end_us = 0;
+      // uint64_t profile_split_decompose_start_us = 0;
+      // uint64_t profile_split_decompose_end_us = 0;
+      // uint64_t profile_split_fragment_build_start_us = 0;
+      // uint64_t profile_split_fragment_build_end_us = 0;
+      // uint64_t profile_split_local_fragment_exec_us = 0;
+      uint64_t profile_split_dispatch_us = 0;
+      // uint64_t profile_local_exec_start_us = 0;
+      // uint64_t profile_local_exec_end_us = 0;
+      // uint64_t profile_wait_remote_start_us = 0;
+      // uint64_t profile_wait_remote_end_us = 0;
+      // uint64_t profile_merge_start_us = 0;
+      // uint64_t profile_merge_end_us = 0;
+      // uint64_t profile_merge_payload_assemble_us = 0;
+      // uint64_t profile_merge_exec_us = 0;
+      // uint64_t profile_cache_start_us = 0;
+      // uint64_t profile_cache_end_us = 0;
+      // uint64_t profile_sign_start_us = 0;
+      // uint64_t profile_sign_end_us = 0;
+      // uint64_t profile_send_start_us = 0;
+      // uint64_t profile_send_end_us = 0;
+
       //proto::QueryResult result; 
       //proto::ReadSet *query_read_set;
 
@@ -385,10 +544,13 @@ class Server : public TransportReceiver, public ::Server, public PingServer {
       // std::set<std::string> dependencies; 
       // std::string result;      //result
       // std::string result_hash; //result_hash
-
+      std::shared_ptr<sharddb::catalog::Catalog> catalog = nullptr;
+      std::shared_ptr<sharddb::pipeline::ExecutionPipeline> pipeline = nullptr;
     };
     typedef tbb::concurrent_hash_map<std::string, QueryMetaData*> queryMetaDataMap; //map from query_id -> QueryMetaData
     queryMetaDataMap queryMetaData;
+    typedef tbb::concurrent_hash_map<std::string, std::vector<std::string>> queryIdToFragmentMap; // map from query id to fragment query IDs
+    queryIdToFragmentMap queryIdToFragmentQueryID;
 
     tbb::concurrent_unordered_set<std::string> alreadyDeleted; //FIXME: JUST FOR TESTING
 
@@ -501,13 +663,41 @@ class Server : public TransportReceiver, public ::Server, public PingServer {
       //void CheckLocalAvailability(const std::string &txn_id, proto::SupplyMissingTxnsMessage &supply_txn, bool sync_on_ts = false);
 
     std::string ExecQuery(QueryReadSetMgr &queryReadSetMgr, QueryMetaData *query_md, bool read_materialized = false, bool eager = false);
+    std::string ExecMultiShardQuery(QueryMetaData *query_md, proto::QueryResult *result, bool recreate_table = false);
     void ExecQueryEagerly(queryMetaDataMap::accessor &q, QueryMetaData *query_md, const std::string &queryId);
     void HandleSyncCallback(queryMetaDataMap::accessor &q, QueryMetaData *query_md, const std::string &queryId);
-    void SendQueryReply(QueryMetaData *query_md);
+    void SendQueryReply(QueryMetaData *query_md, bool sync_reply = false);
+    bool SendingIntermediateQueryResult(QueryMetaData *query_md, proto::QueryResult *result);
     void CacheReadSet(QueryMetaData *query_md, proto::QueryResult *&result, proto::ReadSet *&query_read_set);
     void ProcessSuppliedTxn(const std::string &txn_id, proto::TxnInfo &txn_info, bool &stop);
+    void MergeFragmentReadSetsIntoResult(QueryMetaData *query_md);
+    void MergeFragmentSnapshotsIntoSnapshotManager(QueryMetaData *query_md);
+    void SendShardedQueryFetchRequest(QueryMetaData *query_md, uint64_t sent_group, const std::string &query_id, const std::string &fragment_query_id, 
+      uint64_t fragment_id, const std::string &result_hash, std::set<uint64_t> &matching_replicas);
+    bool CheckShardedHashedResult(QueryMetaData *query_md, uint64_t fragment_id, const std::string& result_hash,
+      std::set<uint64_t> &matching_replicas);
+    void LogShardedReadSetDebug(const char *stage, const Server::QueryMetaData *query_md, const proto::ReadSet &read_set, const std::string &read_set_hash, bool is_intermediate);
+    bool BuildDeferredIndexedProbePayload(QueryMetaData *query_md,
+                                      uint64_t fragment_id,
+                                      const std::string &query_text,
+                                      const std::string &deferred_table_name,
+                                      const std::string &deferred_fragment_sql,
+                                      const std::map<uint64_t, std::string> &local_fragment_payloads,
+                                      const std::unordered_map<uint64_t, std::string> &local_fragment_table_names,
+                                      const std::map<uint64_t, std::string> &remote_fragment_payloads,
+                                      const std::unordered_map<uint64_t, std::string> &fanout_fragment_table_names,
+                                      const Timestamp &query_ts,
+                                      bool use_optimistic_txid,
+                                      TableStore *table_store,
+                                      QueryReadSetMgr *merged_query_read_set_mgr,
+                                      SnapshotManager *merged_snapshot_mgr,
+                                      size_t snapshot_prepared_k,
+                                      uint64_t group_idx,
+                                      uint64_t query_seq_num,
+                                      uint64_t client_id,
+                                      uint64_t retry_version,
+                                      std::string *payload_out);
 
-   
     void CheckWaitingQueries(const std::string &txnDigest, const uint64_t &ts, const uint64_t ts_id, bool is_abort = false, bool non_blocking = false, int tx_ts_mode = 0);
 
     void UpdateWaitingQueries(const std::string &txnDigest, bool is_abort = false);
@@ -515,6 +705,13 @@ class Server : public TransportReceiver, public ::Server, public PingServer {
 
     void FailWaitingQueries(const std::string &txnDigest);
     void FailQuery(QueryMetaData *query_md);
+    void PlanMultiShardQuery(QueryMetaData *query_md, const std::string &queryId, const TransportAddress &remote,
+      const proto::QueryRequest &msg, const proto::Query *query);
+    void RunRemainingLocalFragments(QueryMetaData *query_md, const std::string &queryId, const Timestamp &fragment_exec_ts);
+    void BuildDeferredJoinTemplate(QueryMetaData *query_md, uint64_t fragment_id, const std::string &query_text, const std::string &deferred_table_name,
+      const std::string &deferred_fragment_sql, uint64_t group_idx);
+    std::string MergeLocalAndRemotePayloads(const std::map<uint64_t, std::string>& local_payloads, const std::map<uint64_t, std::string>& remote_payloads);
+
     bool VerifyClientQuery(proto::QueryRequest &msg, const proto::Query *query, std::string &queryId);
     bool VerifyClientSyncProposal(proto::SyncClientProposal &msg, const std::string &queryId);
     void CleanQueries(const proto::Transaction *txn, bool is_commit = true);
@@ -1041,6 +1238,11 @@ class Server : public TransportReceiver, public ::Server, public PingServer {
   proto::SyncClientProposal syncMsg;
   proto::RequestMissingTxns requestTx;
   proto::SupplyMissingTxns supplyTx;
+  proto::ShardedQueryResultData shardedQueryResultData;
+  proto::ShardedQueryRequest shardedQueryRequest;
+  proto::ShardedHashedResult shardedHashedResult;
+  proto::ShardedQueryResultFetchRequest shardedQueryResultFetchRequest;
+  proto::ShardedQueryResultFetchResponse shardedQueryResultFetchResponse;
 
   PingMessage ping;
 
@@ -1173,6 +1375,13 @@ class Server : public TransportReceiver, public ::Server, public PingServer {
   //keep list for exponential timeouts for views.
   std::unordered_map<std::string, uint64_t> FBtimeouts_start; //Timer start time
   std::unordered_map<std::string, uint64_t> exp_timeouts; //current exp timeout size.
+  std::mutex queryID_to_res_mutex;
+  typedef tbb::concurrent_hash_map<std::string, std::unordered_map<uint64_t, std::string>> QueryIDBuffer;
+  QueryIDBuffer queryID_to_result;
+  QueryIDBuffer queryID_to_hash;
+  // map of buffered shard results
+  typedef tbb::concurrent_hash_map<std::string, proto::QueryResult> fragmentQueryResultMap;
+  fragmentQueryResultMap fragmentQueryResult;
 
   //keep list for current view.
   //std::unordered_map<std::string, uint64_t> current_views;
@@ -1233,6 +1442,23 @@ class Server : public TransportReceiver, public ::Server, public PingServer {
   void TEST_MATERIALIZE_FORCE_f(const proto::Transaction *txn, const std::string &tx_id);
   void TEST_READ_MATERIALIZED_f();
   void TEST_READ_FROM_SS_f();
+
+  mean_tracker local_fragments_tracker;
+  mean_tracker send_fragments_tracker;
+  mean_tracker wait_for_sharded_tracker;
+  mean_tracker send_to_shard_tracker;
+  mean_tracker process_fragment_query_tracker;
+  mean_tracker merge_readset_tracker;
+  mean_tracker merge_and_execute_tracker;
+  mean_tracker plan_tracker;
+  mean_tracker deferred_query_tracker;
+  mean_tracker local_query_tracker;
+  mean_tracker empty_join_tracker;
+  mean_tracker deferred_query_executor_tracker;
+  mean_tracker create_temp_tracker;
+  mean_tracker premerge_tracker;
+  uint64_t count = 0;
+  // mean_tracker merge_snapshot_tracker;
 
 };
 

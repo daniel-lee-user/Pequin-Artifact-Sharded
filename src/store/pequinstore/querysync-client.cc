@@ -22,6 +22,7 @@
 #include "store/pequinstore/shardclient.h"
 
 #include <google/protobuf/util/message_differencer.h>
+#include <functional>
 
 #include "store/pequinstore/common.h"
 
@@ -49,6 +50,7 @@ void ShardClient::Query(uint64_t client_seq_num, uint64_t query_seq_num, proto::
   pendingQueries[reqId] = pendingQuery;
   pendingQuery->client_seq_num = client_seq_num;
   pendingQuery->query_seq_num = query_seq_num;
+  pendingQuery->query_template = queryMsg;
 
   pendingQuery->queryDigest = std::move(QueryDigest(queryMsg, (params.query_params.signClientQueries && params.query_params.cacheReadSet && params.hashDigest)));
    
@@ -57,12 +59,15 @@ void ShardClient::Query(uint64_t client_seq_num, uint64_t query_seq_num, proto::
 //   }
    
 
-  //pendingQuery->query = query; //Is this necessary to store? In case of re-send? --> Cannot move since other shards will use same reference.
-  //pendingQuery->qts = ts;
+  pendingQuery->query = queryMsg.query_cmd(); //Is this necessary to store? In case of re-send? --> Cannot move since other shards will use same reference.
+  pendingQuery->qts = queryMsg.timestamp();
 
   //pendingQuery->retry = retry;
 
-  pendingQuery->query_manager = (queryMsg.query_manager() == group);
+  uint64_t coordinator_group = queryMsg.has_primary_coordinator_group()
+            ? queryMsg.primary_coordinator_group()
+            : queryMsg.query_manager();
+  pendingQuery->query_manager = (coordinator_group == static_cast<uint64_t>(group));
   pendingQuery->rtcb = rtcb;
   pendingQuery->rcb = rcb;
 
@@ -87,6 +92,8 @@ void ShardClient::ClearQuery(uint64_t query_seq_num){
     if (itr == pendingQueries.end()) {
         return; // this is a stale request
     }
+
+    GarbageCollectRelayBookkeepingForQuery(query_seq_num);
     delete itr->second;
     pendingQueries.erase(itr);
     query_seq_num_mapping.erase(itr_q);
@@ -269,7 +276,7 @@ void ShardClient::RequestQuery(PendingQuery *pendingQuery, proto::Query &queryMs
     transport->SendMessageToReplica(this, group, GetNthClosestReplica(i), queryReq);
   }
 
-  Debug("[group %i] Sent Query Request [seq:ver] [%lu : %lu] TS[%lu:%lu]: %s", group, pendingQuery->query_seq_num, pendingQuery->retry_version, queryMsg.timestamp().timestamp(), queryMsg.timestamp().id(), queryMsg.query_cmd().c_str());
+  Debug("[group %i] Sent Query Request to %lu replicas [seq:ver] [%lu:%lu:%lu] TS[%lu:%lu]: %s", group, total_msg, pendingQuery->query_seq_num, client_id, pendingQuery->retry_version, queryMsg.timestamp().timestamp(), queryMsg.timestamp().id(), queryMsg.query_cmd().c_str());
 }
 
 
@@ -409,6 +416,7 @@ void ShardClient::CheckSyncStart(PendingQuery *pendingQuery){
 void ShardClient::SyncReplicas(PendingQuery *pendingQuery){
     //0)
     syncMsg.Clear();
+    Debug("[group %i] Sending Query Sync Messages for query [seq:ver] [%lu:%lu:%lu], id: %s \n", group, pendingQuery->query_seq_num, client_id, pendingQuery->retry_version, BytesToHex(pendingQuery->queryDigest, 16).c_str());
    
     if(params.query_params.eagerPlusSnapshot){
         //reset result meta data if we do snapshot on eagerPlusSnapshot path. I.e. as if we were retrying, but in the same version
@@ -465,6 +473,11 @@ void ShardClient::SyncReplicas(PendingQuery *pendingQuery){
                                             //replica replies to a sync msg -> so if client sent a correct one, replica execs that one and replies -- regardless of previous duplicates using same query id.
 
     pendingQuery->merged_ss.set_query_digest(pendingQuery->queryDigest);
+    if(pendingQuery->primary_coord_group != -1) {
+        Debug("Setting primary coord group to %lu for sync msg Query[%lu:%lu:%lu]", pendingQuery->primary_coord_group,
+            pendingQuery->query_seq_num, client_id, pendingQuery->retry_version);
+        syncMsg.set_primary_coord_group(pendingQuery->primary_coord_group);
+    }
 
     //TODO: Copy merged_ss into a vector. Serverside: process the vector, and copy back into a map.
     bool UTF8_safe_mode = true;
@@ -516,7 +529,7 @@ void ShardClient::SyncReplicas(PendingQuery *pendingQuery){
         transport->SendMessageToReplica(this, group, GetNthClosestReplica(i), syncMsg);
     }
 
-    Debug("[group %i] Sent Query Sync Messages for query [seq:ver] [%lu : %lu], id: %s \n", group, pendingQuery->query_seq_num, pendingQuery->retry_version, BytesToHex(pendingQuery->queryDigest, 16).c_str());
+    Debug("[group %i] Sent Query Sync Messages to %lu replicas for query [seq:ver] [%lu:%lu:%lu], id: %s \n", group, total_msg, pendingQuery->query_seq_num, client_id, pendingQuery->retry_version, BytesToHex(pendingQuery->queryDigest, 16).c_str());
 }
 
 
@@ -528,11 +541,12 @@ void ShardClient::HandleQueryResult(proto::QueryResultReply &queryResult){
      auto itr = this->pendingQueries.find(queryResult.req_id());
     if (itr == this->pendingQueries.end()){
         //Panic("Stale Query Result");
+        Debug("Stale query result for req id %lu", queryResult.req_id());
         return; // this is a stale request
     } 
 
     PendingQuery *pendingQuery = itr->second;
-    if(pendingQuery->done) return; //this is a stale request; (Query finished, but Txn not yet)
+    if(pendingQuery->done) {Debug("Stale request for pending query [%lu]", queryResult.req_id()); return;} //this is a stale request; (Query finished, but Txn not yet)
     
     Debug("[group %i] Processing QueryResult Reply for req-id [%lu]", group, queryResult.req_id());
     // if(!pendingQuery->query_manager){
@@ -548,17 +562,17 @@ void ShardClient::HandleQueryResult(proto::QueryResultReply &queryResult){
 
             if (!verifier->Verify(keyManager->GetPublicKey(queryResult.signed_result().process_id()),
                     queryResult.signed_result().data(), queryResult.signed_result().signature())) {
-                Debug("[group %i] Failed to validate signature for query result reply from replica %lu.", group, queryResult.signed_result().process_id());
+                Warning("[group %i] Failed to validate signature for query result reply from replica %lu.", group, queryResult.signed_result().process_id());
                 return;
             }
             if(!validated_result.ParseFromString(queryResult.signed_result().data())) {
-                Debug("[group %i] Invalid serialization of Result.", group);
+                Warning("[group %i] Invalid serialization of Result.", group);
                 return;
             }
            replica_result = &validated_result;
 
             if(replica_result->replica_id() != queryResult.signed_result().process_id()){
-                Debug("Replica %lu falsely claims to be replica %lu", queryResult.signed_result().process_id(), replica_result->replica_id());
+                Warning("Replica %lu falsely claims to be replica %lu", queryResult.signed_result().process_id(), replica_result->replica_id());
                 return;
             } 
       
@@ -575,23 +589,30 @@ void ShardClient::HandleQueryResult(proto::QueryResultReply &queryResult){
         return;
     }
 
-    Debug("[group %i] Received Valid QueryResult Reply for request [%lu : %lu] from replica %lu.", group, pendingQuery->query_seq_num, pendingQuery->retry_version, replica_result->replica_id());
+    Debug("[group %i] Received Valid QueryResult Reply for request [%lu:%lu:%lu] from replica %lu.", group, pendingQuery->query_seq_num, client_id, pendingQuery->retry_version, replica_result->replica_id());
 
     //3) check whether replica in group.
     if (!IsReplicaInGroup(replica_result->replica_id(), group, config)) {
-      Debug("[group %d] Query Result from replica %lu who is not in group.",
+      Warning("[group %d] Query Result from replica %lu who is not in group.",
           group, replica_result->replica_id());
       return;
     }
 
     //4) check for duplicates -- (ideally check before verifying sig)
     if (!pendingQuery->resultsVerified.insert(replica_result->replica_id()).second) {
-      Debug("Already received query result from replica %lu.", replica_result->replica_id());
+      Warning("Already received query result from replica %lu.", replica_result->replica_id());
       return;
     }
 
      //Debug("[group %i] QueryResult Reply for req %lu is valid. Processing result %s:", group, queryResult.req_id(), replica_result->query_result());
     pendingQuery->numResults++;
+    UW_ASSERT(replica_result->query_seq_num() == pendingQuery->query_seq_num);
+    UW_ASSERT(replica_result->client_id() == client_id);
+
+    Debug("Received query result[%lu:%lu:%lu] %s for ts (%lu:%lu)",
+        replica_result->query_seq_num(), replica_result->client_id(), pendingQuery->retry_version, pendingQuery->query.c_str(),
+        pendingQuery->qts.timestamp(), pendingQuery->qts.id());
+
     
     
     int matching_res;
@@ -740,6 +761,7 @@ void ShardClient::HandleQueryResult(proto::QueryResultReply &queryResult){
 
         Result_mgr &result_mgr = pendingQuery->result_freq[validated_result_hash][replica_result->query_result()]; //[validated_result_hash];  //Could flatten this into 2D structure if make result part of result_hash... But we need access to result
         matching_res = ++result_mgr.freq; //map should be default initialized to 0.
+        // pendingQuery->received_from_replica[validated_result_hash].push_back(replica_result->replica_id());
 
         //In eager mode, account for the fact that table versions might differ (even though the result & read set are the same) because it is too coarse => select the min for safety
         if(pendingQuery->eager_mode){
@@ -769,10 +791,20 @@ void ShardClient::HandleQueryResult(proto::QueryResultReply &queryResult){
        
     
         if(pendingQuery->result_freq[validated_result_hash].size() > 1){
-            Notice("Two different results with the same read hash.... Query: %s", pendingQuery->query.c_str());
+            Notice("Two different results with the same read hash.... Query[%lu:%lu] %s for ts (%lu:%lu)",
+                replica_result->query_seq_num(), replica_result->client_id(), pendingQuery->query.c_str(),
+                pendingQuery->qts.timestamp(), pendingQuery->qts.id());
+            // for(auto &replica_idx : pendingQuery->received_from_replica[validated_result_hash]) {
+            //     Notice("Replica idx is %lu", replica_idx);
+            // }
+            Notice("Replica IDX for most recent result is %lu", replica_result->replica_id());
             for(auto &read: replica_result->query_read_set().read_set()){
             Notice("Read key %s with version [%lu:%lu]", read.key().c_str(), read.readtime().timestamp(), read.readtime().id());
             }
+            for(auto &dep: replica_result->query_read_set().deps()){
+                Notice("Read key dep %s with version [%lu:%lu]", dep.write().prepared_txn_digest(), dep.write().prepared_timestamp().timestamp(), dep.write().prepared_timestamp().id());
+            }
+
             Notice("validated read hash: %s", BytesToHex(validated_result_hash, 16).c_str());
             for(auto &[r, _]: pendingQuery->result_freq[validated_result_hash]){
                 Notice("result: %lu", std::hash<std::string>{}(r));
@@ -971,8 +1003,10 @@ void ShardClient::HandleQueryResult(proto::QueryResultReply &queryResult){
         ProcessSync(pendingQuery, replica_result->mutable_local_ss());
     }
 
-    Debug("[group %i] Waiting for additional QueryResult Replies for Req %lu. So far: %d. maxWait %d \n", group, queryResult.req_id(), pendingQuery->resultsVerified.size(), maxWait);
-   
+    
+    Debug("[group %i] Waiting for additional QueryResult Replies for Req %lu Query[%lu:%lu:%lu]. So far: %d. maxWait %d \n", group, queryResult.req_id(),
+                pendingQuery->query_seq_num, client_id, pendingQuery->retry_version,
+                pendingQuery->resultsVerified.size(), maxWait);
     //8) remove pendingQuery object --> happens in upcall to client (calls ClearQuery)
 }
 
@@ -1149,6 +1183,7 @@ void ShardClient::HandlePointQueryResult(proto::PointQueryResultReply &queryResu
     bool finished = ProcessRead(queryResult.req_id(), req, read_t::POINT, write, queryResult.has_proof(), proof, queryResult);
 
     if(finished){
+        GarbageCollectRelayBookkeepingForQuery(pendingQuery->query_seq_num);
         query_seq_num_mapping.erase(pendingQuery->query_seq_num);
          pendingQueries.erase(itr);
          delete pendingQuery;
@@ -1493,6 +1528,413 @@ bool ShardClient::isValidQueryDep(const uint64_t &query_seq_num, const std::stri
   }
  
   return false;
+}
+
+uint64_t ShardClient::ResolveRootRelayReqId(uint64_t req_id) const {
+    if (pendingQueries.find(req_id) != pendingQueries.end()) {
+        return req_id;
+    }
+
+    uint64_t parent_req_id = (req_id >> 16);
+    if (parent_req_id != 0 && pendingQueries.find(parent_req_id) != pendingQueries.end()) {
+        return parent_req_id;
+    }
+
+    return 0;
+}
+
+bool ShardClient::IsStaleRelayReqId(uint64_t req_id) const {
+    return staleRelayReqIds.find(req_id) != staleRelayReqIds.end();
+}
+
+void ShardClient::MarkRelayReqIdStale(uint64_t req_id, uint64_t query_seq_num) {
+    staleRelayReqIds.insert(req_id);
+    staleRelayReqIdToQuerySeq[req_id] = query_seq_num;
+}
+
+void ShardClient::GarbageCollectRelayBookkeepingForQuery(uint64_t query_seq_num) {
+    std::vector<uint64_t> stale_to_erase;
+    stale_to_erase.reserve(staleRelayReqIdToQuerySeq.size());
+    for (const auto &entry : staleRelayReqIdToQuerySeq) {
+        if (entry.second == query_seq_num) {
+            stale_to_erase.push_back(entry.first);
+        }
+    }
+
+    for (uint64_t req_id : stale_to_erase) {
+        staleRelayReqIds.erase(req_id);
+        staleRelayReqIdToQuerySeq.erase(req_id);
+        pendingShardedQueryRequests.erase(req_id);
+        pendingShardedHashedResults.erase(req_id);
+        pendingShardedQueryResultData.erase(req_id);
+        forwardedShardedQueryRequestReqIds.erase(req_id);
+        forwardedShardedHashedResultReqIds.erase(req_id);
+        forwardedShardedQueryResultDataReqIds.erase(req_id);
+    }
+}
+
+void ShardClient::TriggerRelaySnapshotFallback(uint64_t req_id, const char *relay_type) {
+    uint64_t root_req_id = ResolveRootRelayReqId(req_id);
+    if (root_req_id == 0) {
+        Warning("[group %i] Relay quorum timeout for %s req-id [%lu], but no root pending query was found for snapshot fallback",
+                group, relay_type, req_id);
+        return;
+    }
+
+    if (!relaySnapshotFallbackStartedRootReqIds.insert(root_req_id).second) {
+        Warning("[group %i] Snapshot fallback for root req-id [%lu] already started; ignoring %s timeout",
+              group, root_req_id, relay_type);
+        return;
+    }
+
+    auto itr = pendingQueries.find(root_req_id);
+    if (itr == pendingQueries.end() || itr->second == nullptr) {
+        return;
+    }
+
+    PendingQuery *pendingQuery = itr->second;
+    uint64_t query_seq_num = pendingQuery->query_seq_num;
+
+    // Mark timed-out relay request lineage as stale so late replies are ignored.
+    MarkRelayReqIdStale(req_id, query_seq_num);
+    MarkRelayReqIdStale(root_req_id, query_seq_num);
+
+    for (auto pending_itr = pendingShardedQueryRequests.begin(); pending_itr != pendingShardedQueryRequests.end();) {
+        if (ResolveRootRelayReqId(pending_itr->first) == root_req_id) {
+            MarkRelayReqIdStale(pending_itr->first, query_seq_num);
+            pending_itr = pendingShardedQueryRequests.erase(pending_itr);
+        } else {
+            ++pending_itr;
+        }
+    }
+    for (auto pending_itr = pendingShardedHashedResults.begin(); pending_itr != pendingShardedHashedResults.end();) {
+        if (ResolveRootRelayReqId(pending_itr->first) == root_req_id) {
+            MarkRelayReqIdStale(pending_itr->first, query_seq_num);
+            pending_itr = pendingShardedHashedResults.erase(pending_itr);
+        } else {
+            ++pending_itr;
+        }
+    }
+    for (auto pending_itr = pendingShardedQueryResultData.begin(); pending_itr != pendingShardedQueryResultData.end();) {
+        if (ResolveRootRelayReqId(pending_itr->first) == root_req_id) {
+            MarkRelayReqIdStale(pending_itr->first, query_seq_num);
+            pending_itr = pendingShardedQueryResultData.erase(pending_itr);
+        } else {
+            ++pending_itr;
+        }
+    }
+
+    if (!pendingQuery->query_template.has_timestamp()) {
+        Warning("[group %i] Relay quorum timeout fallback cannot retry root req-id [%lu] because query template has no timestamp",
+                group, root_req_id);
+        return;
+    }
+    Warning("[group %i] Relay quorum timeout for %s req-id [%lu]. Retrying root query [%lu:%lu] via snapshot path",
+            group,
+            relay_type,
+            req_id,
+            pendingQuery->query_seq_num,
+            pendingQuery->retry_version + 1);
+
+    proto::Query retry_query = pendingQuery->query_template;
+    retry_query.set_retry_version(pendingQuery->retry_version + 1);
+    RetryQuery(pendingQuery->query_seq_num, retry_query, pendingQuery->is_point, pendingQuery->prcb);
+}
+
+void ShardClient::HandleShardedQueryRequest(proto::ShardedQueryRequest &msg){
+    Debug("[group %i] RX ShardedQueryRequest: req_id=%lu sender_replica=%lu sender_group=%i target_group=%lu",
+        group,
+        msg.req_id(),
+        msg.replica_id(),
+        group,
+        msg.target_group());
+
+    if (IsStaleRelayReqId(msg.req_id())) {
+        Warning("[group %i] Ignoring stale ShardedQueryRequest for req-id [%lu] after snapshot fallback", group, msg.req_id());
+        return;
+    }
+
+    if (!IsReplicaInGroup(msg.replica_id(), group, config)) {
+        Warning("[group %d] ShardedQueryRequest from replica %lu who is not in group.", group, msg.replica_id());
+        return;
+    }
+
+    if (forwardedShardedQueryRequestReqIds.find(msg.req_id()) != forwardedShardedQueryRequestReqIds.end()) {
+        Debug("[group %i] ShardedQueryRequest req-id [%lu] already forwarded; ignoring later quorum candidates", group, msg.req_id());
+        return;
+    }
+    uint64_t root_req_id = ResolveRootRelayReqId(msg.req_id());
+    if(pendingQueries.find(root_req_id) != pendingQueries.end()) {
+        PendingQuery *pendingQuery = pendingQueries[root_req_id];
+        if(pendingQuery->primary_coord_group == -1) {
+            Debug("Pending query req-id %lu set primary coord group to %lu", root_req_id, group);
+            pendingQuery->primary_coord_group = group; // this is definitely a sharded query
+        }
+    } else {
+        Debug("Pending query not found for msg req id %lu", root_req_id);
+    }
+
+    PendingShardedQueryRequests &pending = pendingShardedQueryRequests[msg.req_id()];
+    if (pending.forwarded) return;
+
+    if (!pending.verified_replicas.insert(msg.replica_id()).second) {
+        Warning("Duplicate ShardedQueryRequest ignored for req-id [%lu] from replica %lu", msg.req_id(), msg.replica_id());
+        return;
+    }
+
+    std::string query_blob;
+    msg.query_request().SerializeToString(&query_blob);
+    std::string key = std::to_string(msg.target_group()) + std::string("|") + query_blob;
+
+    pending.query_by_key[key] = msg.query_request();
+    pending.target_group_by_key[key] = msg.target_group();
+    uint64_t matching = ++pending.matching_count[key];
+
+    Debug("[group %i] ShardedQueryRequest req-id [%lu] matching count now %lu", group, msg.req_id(), matching);
+
+    if (matching == static_cast<uint64_t>(config->f + 1)) {
+        uint64_t target_group = pending.target_group_by_key[key];
+        proto::QueryRequest &query_req = pending.query_by_key[key];
+        UW_ASSERT(!query_req.designated_for_reply()); // should already be false...
+        UW_ASSERT(query_req.query().has_relay_query_id());
+        UW_ASSERT(query_req.query().has_relay_fragment_id());
+        UW_ASSERT(!query_req.is_point());
+        Debug("Sending forwarded query request for Query[%lu:%lu:%lu] id %s fragment id %lu relay query id %s",
+            query_req.query().query_seq_num(),
+            query_req.query().client_id(),
+            query_req.query().retry_version(), 
+            BytesToHex(QueryDigest(query_req.query(), false), 24).c_str(),
+            query_req.query().relay_fragment_id(), 
+            BytesToHex(query_req.query().relay_query_id(), 24).c_str());
+        for (size_t i = 0; i < static_cast<size_t>(config->n); i++) {
+            Debug("Sending to replica %d in target group %d", GetNthClosestReplica(i), static_cast<int>(target_group));
+            transport->SendMessageToReplica(this, static_cast<int>(target_group), GetNthClosestReplica(i), query_req);
+        }
+
+        pending.forwarded = true;
+        forwardedShardedQueryRequestReqIds.insert(msg.req_id());
+        Debug("[group %i] Forwarded ShardedQueryRequest req-id [%lu] to target group %lu after reaching exactly f+1 matching responses",
+                group,
+                msg.req_id(),
+                target_group);
+        pendingShardedQueryRequests.erase(msg.req_id());
+        return;
+    }
+
+    const uint64_t fallback_threshold = static_cast<uint64_t>(config->n - config->f);
+    if (pending.verified_replicas.size() >= fallback_threshold) {
+        Panic("[group %i] Received n-f=%lu ShardedQueryRequest replies for req-id [%lu] without any f+1 matching quorum; triggering snapshot fallback",
+                group,
+                fallback_threshold,
+                msg.req_id());
+        pendingShardedQueryRequests.erase(msg.req_id());
+        TriggerRelaySnapshotFallback(msg.req_id(), "ShardedQueryRequest");
+    }
+}
+
+void ShardClient::HandleShardedHashedResult(proto::ShardedHashedResult &msg){
+        Debug("[group %i] Received ShardedHashedResult for req-id [%lu] from replica %lu targeting group %lu", group, msg.req_id(), msg.replica_id(), msg.target_group());
+
+    if (IsStaleRelayReqId(msg.req_id())) {
+        Warning("[group %i] Ignoring stale ShardedHashedResult for req-id [%lu] after snapshot fallback", group, msg.req_id());
+        return;
+    }
+
+    if (!IsReplicaInGroup(msg.replica_id(), group, config)) {
+        Warning("[group %d] ShardedHashedResult from replica %lu who is not in group.", group, msg.replica_id());
+        return;
+    }
+
+    if (forwardedShardedHashedResultReqIds.find(msg.req_id()) != forwardedShardedHashedResultReqIds.end()) {
+        Debug("[group %i] ShardedHashedResult req-id [%lu] already forwarded; ignoring later quorum candidates", group, msg.req_id());
+        return;
+    }
+
+    PendingShardedHashedResults &pending = pendingShardedHashedResults[msg.req_id()];
+    if (pending.forwarded) return;
+
+    std::string key = std::to_string(msg.target_group()) + std::string("|") +
+                      std::to_string(msg.source_group()) + std::string("|") +
+                      (msg.has_fragment_id() ? std::to_string(msg.fragment_id()) : std::string("NO_FRAGMENT")) +
+                      std::string("|") + msg.query_id() + std::string("|") +
+                      msg.result_hash();
+
+    // Debug("key is %s", key.c_str());
+
+    // auto &verified_replicas_for_key = pending.verified_replicas_by_key[key];
+    // if (!verified_replicas_for_key.insert(msg.replica_id()).second) {
+    //     Warning("Duplicate ShardedHashedResult ignored for req-id [%lu] key[%s] from replica %lu",
+    //           msg.req_id(),
+    //           key.c_str(),
+    //           msg.replica_id());
+    //     return;
+    // }
+
+    if (!pending.verified_replicas.insert(msg.replica_id()).second) {
+        Warning("Duplicate ShardedHashedResult ignored for req-id [%lu] from replica %lu", msg.req_id(), msg.replica_id());
+        return;
+    }
+
+    if (pending.result_by_key.find(key) == pending.result_by_key.end()) {
+        pending.result_by_key[key] = msg;
+    }
+    pending.target_group_by_key[key] = msg.target_group();
+    uint64_t matching = ++pending.matching_count[key];
+
+    Debug("[group %i] ShardedHashedResult req-id [%lu] matching count now %lu", group, msg.req_id(), matching);
+
+    // Track all replicas in this f+1 hash quorum so coordinator replicas can
+    // fetch matching payloads if direct-send payload hash validation fails.
+    auto &matching_replicas = pending.matching_replicas_by_key[key];
+    matching_replicas.insert(msg.replica_id());
+
+    const uint64_t fallback_threshold = static_cast<uint64_t>(config->n - config->f);
+    if (pending.verified_replicas.size() >= fallback_threshold) {
+        Panic("[group %i] Received n-f=%lu Handle Sharded Hashed Result replies for req-id [%lu] without any f+1 matching quorum; triggering snapshot fallback",
+                group,
+                fallback_threshold,
+                msg.req_id());
+        pendingShardedHashedResults.erase(msg.req_id());
+        TriggerRelaySnapshotFallback(msg.req_id(), "ShardedHashedResult");
+    }
+
+    if (matching < static_cast<uint64_t>(config->f + 1)) {
+        return;
+    }
+
+    uint64_t target_group = pending.target_group_by_key[key];
+    proto::ShardedHashedResult &result_msg = pending.result_by_key[key];
+    result_msg.clear_matching_replicas();
+    for (const auto replica_id : matching_replicas) {
+        Debug("Adding matching replica %lu", replica_id);
+        result_msg.add_matching_replicas(replica_id);
+    }
+    if(!result_msg.has_fragment_id()) {
+        Warning("client does not have fragment ID for result msg");
+    }
+
+    for (size_t i = 0; i < static_cast<size_t>(config->n); ++i) {
+        transport->SendMessageToReplica(this, static_cast<int>(target_group), GetNthClosestReplica(i), result_msg);
+    }
+
+    pending.forwarded = true;
+    forwardedShardedHashedResultReqIds.insert(msg.req_id());
+    // uint64_t root_req_id = ResolveRootRelayReqId(msg.req_id());
+    // if(pendingQueries.find(root_req_id) != pendingQueries.end()) {
+    //     PendingQuery *pendingQuery = pendingQueries[root_req_id];
+    //     Warning("[group %i] Forwarded ShardedHashedResult req-id [%lu] Query[%lu:%lu:%lu] fragment id %s query ID %s to target group %lu after f+1 matches", group, msg.req_id(),
+    //         pendingQuery->query_seq_num, client_id, pendingQuery->retry_version, BytesToHex(msg.fragment_query_id(), 24).c_str(), BytesToHex(msg.query_id(), 24).c_str(), target_group);
+    // }
+
+    pendingShardedHashedResults.erase(msg.req_id());
+}
+
+void ShardClient::HandleShardedQueryResultData(proto::ShardedQueryResultData &msg){
+    Debug("[group %i] RX ShardedQueryResultData: req_id=%lu sender_replica=%lu source_group=%lu target_group=%lu",
+        group,
+        msg.req_id(),
+        msg.replica_id(),
+        msg.source_group(),
+        msg.target_group());
+
+    if (IsStaleRelayReqId(msg.req_id())) {
+        Warning("[group %i] Ignoring stale ShardedQueryResultData for req-id [%lu] after snapshot fallback", group, msg.req_id());
+        return;
+    }
+
+    if (!IsReplicaInGroup(msg.replica_id(), msg.source_group(), config)) {
+        Warning("[group %d] ShardedQueryResultData from replica %lu who is not in source group %lu.", group, msg.replica_id(), msg.source_group());
+        return;
+    }
+
+    std::string key = std::to_string(msg.target_group()) + std::string("|") +
+                        std::to_string(msg.source_group()) + std::string("|") +
+                        msg.query_id() + std::string("|") +
+                        msg.result_hash() + std::string("|") +
+                        msg.result_payload();
+
+    const uint64_t query_id_component_hash = std::hash<std::string>{}(msg.query_id());
+    const uint64_t result_hash_component_hash = std::hash<std::string>{}(msg.result_hash());
+    const uint64_t payload_component_hash = std::hash<std::string>{}(msg.result_payload());
+    const uint64_t match_key_hash = std::hash<std::string>{}(key);
+    const std::string query_id_hex = BytesToHex(msg.query_id(), 16);
+    const std::string result_hash_hex = BytesToHex(msg.result_hash(), 16);
+
+    Debug("[group %i] ShardedQueryResultData match-key hash debug: req_id=%lu sender_replica=%lu source_group=%lu target_group=%lu key_hash=%lu key_fields={target_group|source_group|query_id|result_hash|result_payload} query_id_hash=%lu query_id_hex_prefix=%s result_hash_hash=%lu result_hash_hex_prefix=%s payload_hash=%lu payload_size=%zu",
+            group,
+            msg.req_id(),
+            msg.replica_id(),
+            msg.source_group(),
+            msg.target_group(),
+            match_key_hash,
+            query_id_component_hash,
+            query_id_hex.c_str(),
+            result_hash_component_hash,
+            result_hash_hex.c_str(),
+            payload_component_hash,
+            msg.result_payload().size());
+
+    if (forwardedShardedQueryResultDataReqIds.find(msg.req_id()) != forwardedShardedQueryResultDataReqIds.end()) {
+        Debug("[group %i] ShardedQueryResultData req-id [%lu] already forwarded; ignoring later quorum candidates", group, msg.req_id());
+        return;
+    }
+
+    PendingShardedQueryResultData &pending = pendingShardedQueryResultData[msg.req_id()];
+    if (pending.forwarded) return;
+
+    if (!pending.verified_replicas.insert(msg.replica_id()).second) {
+        Warning("Duplicate ShardedQueryResultData ignored for req-id [%lu] from replica %lu", msg.req_id(), msg.replica_id());
+        return;
+    }
+
+    uint64_t root_req_id = ResolveRootRelayReqId(msg.req_id());
+    if(pendingQueries.find(root_req_id) != pendingQueries.end()) {
+        PendingQuery *pendingQuery = pendingQueries[root_req_id];
+        if(pendingQuery->primary_coord_group == -1) {
+            Debug("Pending query req-id %lu set primary coord group to %lu", root_req_id, group);
+            pendingQuery->primary_coord_group = group; // this is definitely a sharded query
+        }
+        Debug("Received ShardedQueryResultData for query[%lu:%lu:%lu], req-id %lu root id: %lu from replica %lu", pendingQuery->query_seq_num, client_id, pendingQuery->retry_version,
+             msg.req_id(), root_req_id, msg.replica_id());
+    } else {
+        Debug("Pending query not found for msg req id %lu", root_req_id);
+    }
+
+
+    pending.result_by_key[key] = msg;
+    pending.target_group_by_key[key] = msg.target_group();
+    uint64_t matching = ++pending.matching_count[key];
+
+    Debug("[group %i] ShardedQueryResultData req-id [%lu] matching count now %lu", group, msg.req_id(), matching);
+
+    if (matching == static_cast<uint64_t>(config->f + 1)) {
+        uint64_t target_group = pending.target_group_by_key[key];
+        proto::ShardedQueryResultData &result_msg = pending.result_by_key[key];
+        result_msg.set_from_client(true);
+        for (size_t i = 0; i < static_cast<size_t>(config->n); ++i) {
+            // Warning("Sending result message of type %s", result_msg.GetTypeName().c_str());
+            transport->SendMessageToReplica(this, static_cast<int>(target_group), GetNthClosestReplica(i), result_msg);
+        }
+
+        pending.forwarded = true;
+        forwardedShardedQueryResultDataReqIds.insert(msg.req_id());
+        Debug("[group %i] Forwarded ShardedQueryResultData req-id [%lu] to target group %lu after reaching exactly f+1 matching responses",
+                group,
+                msg.req_id(),
+                target_group);
+        pendingShardedQueryResultData.erase(msg.req_id());
+        return;
+    }
+
+    const uint64_t fallback_threshold = static_cast<uint64_t>(config->n - config->f);
+    if (pending.verified_replicas.size() >= fallback_threshold) {
+        Panic("[group %i] Received n-f=%lu ShardedQueryResultData replies for req-id [%lu] without any f+1 matching quorum; triggering snapshot fallback",
+                group,
+                fallback_threshold,
+                msg.req_id());
+        pendingShardedQueryResultData.erase(msg.req_id());
+        TriggerRelaySnapshotFallback(msg.req_id(), "ShardedQueryResultData");
+    }
 }
 
 } //namespace pequinstore

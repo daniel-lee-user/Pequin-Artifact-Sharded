@@ -51,6 +51,7 @@ src/store/bftsmartstore_stable/library/remote
 src/store/bftsmartstore/library/jars
 
 output/
+extra-output/
 
 .vscode/
 src/.vscode

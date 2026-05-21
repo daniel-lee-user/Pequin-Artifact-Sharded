@@ -194,6 +194,8 @@ class IndicusCodebase(ExperimentCodebase):
             if 'sign_client_queries' in config['replication_protocol_settings']:
                 client_command += " --pequin_sign_client_queries=%s" % str(config['replication_protocol_settings']['sign_client_queries']).lower()
 
+            if 'use_common_coordinator' in config['replication_protocol_settings']:
+                client_command += " --pequin_use_common_coordinator=%s" % str(config['replication_protocol_settings']['use_common_coordinator']).lower()
 
          
         
@@ -607,6 +609,12 @@ class IndicusCodebase(ExperimentCodebase):
                 replica_command += " --pequin_query_profiling_slow_threshold_us %d" % config['replication_protocol_settings']['query_profiling_slow_threshold_us']
             if 'left_join_threshold' in config['replication_protocol_settings']:
                 replica_command += " --pequin_left_join_threshold %d" % config['replication_protocol_settings']['left_join_threshold']
+            if 'direct_send_replica' in config['replication_protocol_settings']:
+                replica_command += " --pequin_direct_send_replica=%s" % str(config['replication_protocol_settings']['direct_send_replica']).lower()
+            if 'ignore_subquery_confirmation' in config['replication_protocol_settings']:
+                replica_command += " --pequin_ignore_subquery_confirmation=%s" % str(config['replication_protocol_settings']['ignore_subquery_confirmation']).lower()
+            if 'use_client_shard_data' in config['replication_protocol_settings']:
+                replica_command += " --pequin_use_client_shard_data=%s" % str(config['replication_protocol_settings']['use_client_shard_data']).lower()
 
         if config['replication_protocol'] == 'crdb':
             if 'sign_messages' in config['replication_protocol_settings']:

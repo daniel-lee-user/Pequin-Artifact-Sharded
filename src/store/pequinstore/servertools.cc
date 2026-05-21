@@ -434,6 +434,120 @@ void Server::ManageDispatchSupplyTx(const TransportAddress &remote, const std::s
     }
 }
 
+void Server::ManageDispatchShardedQueryResultData(const TransportAddress &remote, const std::string &data){
+
+   if(!params.mainThreadDispatching || (params.dispatchMessageReceive && !params.query_params.parallel_queries ) ){
+       shardedQueryResultData.ParseFromString(data);
+       HandleShardedQueryResultData(remote, shardedQueryResultData);
+    }
+    else{
+      proto::ShardedQueryResultData* resultCopy = new proto::ShardedQueryResultData();
+      resultCopy->ParseFromString(data);
+      auto f = [this, &remote, resultCopy](){
+        this->HandleShardedQueryResultData(remote, *resultCopy);
+        delete resultCopy;
+        return (void*) true;
+      };
+      if(params.query_params.parallel_queries){
+        transport->DispatchTP_noCB(std::move(f));
+      }
+      else{
+        transport->DispatchTP_main(std::move(f));
+      }
+    }
+}
+
+void Server::ManageDispatchShardedQueryRequest(const TransportAddress &remote, const std::string &data){
+
+   if(!params.mainThreadDispatching || (params.dispatchMessageReceive && !params.query_params.parallel_queries ) ){
+       shardedQueryRequest.ParseFromString(data);
+       HandleShardedQueryRequest(remote, shardedQueryRequest);
+    }
+    else{
+      proto::ShardedQueryRequest* resultCopy = new proto::ShardedQueryRequest();
+      resultCopy->ParseFromString(data);
+      auto f = [this, &remote, resultCopy](){
+        this->HandleShardedQueryRequest(remote, *resultCopy);
+        delete resultCopy;
+        return (void*) true;
+      };
+      if(params.query_params.parallel_queries){
+        transport->DispatchTP_noCB(std::move(f));
+      }
+      else{
+        transport->DispatchTP_main(std::move(f));
+      }
+    }
+}
+
+void Server::ManageDispatchShardedHashedResult(const TransportAddress &remote, const std::string &data){
+
+   if(!params.mainThreadDispatching || (params.dispatchMessageReceive && !params.query_params.parallel_queries ) ){
+       shardedHashedResult.ParseFromString(data);
+       HandleShardedHashedResult(remote, shardedHashedResult);
+    }
+    else{
+      proto::ShardedHashedResult* resultCopy = new proto::ShardedHashedResult();
+      resultCopy->ParseFromString(data);
+      auto f = [this, &remote, resultCopy](){
+        this->HandleShardedHashedResult(remote, *resultCopy);
+        delete resultCopy;
+        return (void*) true;
+      };
+      if(params.query_params.parallel_queries){
+        transport->DispatchTP_noCB(std::move(f));
+      }
+      else{
+        transport->DispatchTP_main(std::move(f));
+      }
+    }
+}
+
+void Server::ManageDispatchShardedQueryResultFetchRequest(const TransportAddress &remote, const std::string &data){
+
+   if(!params.mainThreadDispatching || (params.dispatchMessageReceive && !params.query_params.parallel_queries ) ){
+       shardedQueryResultFetchRequest.ParseFromString(data);
+       HandleShardedQueryResultFetchRequest(remote, shardedQueryResultFetchRequest);
+    }
+    else{
+      proto::ShardedQueryResultFetchRequest* resultCopy = new proto::ShardedQueryResultFetchRequest();
+      resultCopy->ParseFromString(data);
+      auto f = [this, &remote, resultCopy](){
+        this->HandleShardedQueryResultFetchRequest(remote, *resultCopy);
+        delete resultCopy;
+        return (void*) true;
+      };
+      if(params.query_params.parallel_queries){
+        transport->DispatchTP_noCB(std::move(f));
+      }
+      else{
+        transport->DispatchTP_main(std::move(f));
+      }
+    }
+}
+
+void Server::ManageDispatchShardedQueryResultFetchResponse(const TransportAddress &remote, const std::string &data){
+
+   if(!params.mainThreadDispatching || (params.dispatchMessageReceive && !params.query_params.parallel_queries ) ){
+       shardedQueryResultFetchResponse.ParseFromString(data);
+       HandleShardedQueryResultFetchResponse(remote, shardedQueryResultFetchResponse);
+    }
+    else{
+      proto::ShardedQueryResultFetchResponse* resultCopy = new proto::ShardedQueryResultFetchResponse();
+      resultCopy->ParseFromString(data);
+      auto f = [this, &remote, resultCopy](){
+        this->HandleShardedQueryResultFetchResponse(remote, *resultCopy);
+        delete resultCopy;
+        return (void*) true;
+      };
+      if(params.query_params.parallel_queries){
+        transport->DispatchTP_noCB(std::move(f));
+      }
+      else{
+        transport->DispatchTP_main(std::move(f));
+      }
+    }
+}
 //Backup Code for Managing thread location for querysync-server.cc SupplyTxn HandleWriteback
  // if(!params.mainThreadDispatching ){
             //      //if !mainThreadDispatching: -> parallel_queries cannot be used. 

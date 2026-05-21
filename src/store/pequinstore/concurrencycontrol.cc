@@ -264,10 +264,23 @@ proto::ConcurrencyControl::Result Server::fetchReadSet(queryMetaDataMap::const_a
       } 
  
       if(!cached_queryResult.has_query_result_hash() || query_group_md->read_set_hash() != cached_queryResult.query_result_hash()){
-        Debug("Txn[%s]. Query[%s].Cached wrong read-set %s. Require %s", BytesToHex(txnDigest, 16).c_str(), BytesToHex(query_md.query_id(), 16).c_str(),
+        if (!cached_query_md->designated_for_reply) {
+          // This is possible if this was a sharded query
+          // To actually do this check we would need to update query hash on all shards to match final query result at the coordinator
+          // so shards that are involved in query but are not coordinators can just ignore the query hash check.
+          Debug("Txn[%s]. Query[%s]. Non-designated cached query hash mismatch for local group %d (cached=%s required=%s). Accepting local cached read-set.",
+            BytesToHex(txnDigest, 16).c_str(),
+            BytesToHex(query_md.query_id(), 16).c_str(),
+            groupIdx,
+            BytesToHex(cached_queryResult.query_result_hash(), 16).c_str(),
+            BytesToHex(query_group_md->read_set_hash(), 16).c_str());
+          stats.Increment("cached_read_set_non_designated_hash_mismatch_tolerated", 1);
+        } else {
+          Debug("Txn[%s]. Query[%s].Cached wrong read-set %s. Require %s", BytesToHex(txnDigest, 16).c_str(), BytesToHex(query_md.query_id(), 16).c_str(),
                 BytesToHex(cached_queryResult.query_result_hash(), 16).c_str(), BytesToHex(query_group_md->read_set_hash(), 16).c_str());
-        stats.Increment("cached_read_set_different", 1);
-        return proto::ConcurrencyControl::ABSTAIN;
+          stats.Increment("cached_read_set_different", 1);
+          return proto::ConcurrencyControl::ABSTAIN;
+        }
       } 
      
       //5) Use Read set.

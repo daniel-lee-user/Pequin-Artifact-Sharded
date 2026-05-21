@@ -6,8 +6,10 @@
 #include "../planner/aggregate_plan.h"
 #include "../planner/join_plan.h"
 #include "../catalog/catalog.h"
+#include "../../../common/partitioner.h"
 #include <iostream>
 #include <functional>
+#include <set>
 #include <unordered_set>
 
 namespace sharddb {
@@ -212,7 +214,9 @@ std::unique_ptr<planner::AbstractPlan> StatementTranslator::TranslateSelect(cons
 
       auto grouped_plan = WrapWithGroupByIfNeeded(std::move(join_plan), stmt);
       auto ordered_plan = WrapWithOrderByIfNeeded(std::move(grouped_plan), stmt);
-      return WrapWithLimitIfNeeded(std::move(ordered_plan), stmt);
+      auto final_plan = WrapWithLimitIfNeeded(std::move(ordered_plan), stmt);
+      AnnotatePlanShardRouting(final_plan.get());
+      return final_plan;
     }
 
     auto* join = stmt->fromTable->join;
@@ -252,7 +256,9 @@ std::unique_ptr<planner::AbstractPlan> StatementTranslator::TranslateSelect(cons
       }
       auto grouped_plan = WrapWithGroupByIfNeeded(std::move(join_plan), stmt);
       auto ordered_plan = WrapWithOrderByIfNeeded(std::move(grouped_plan), stmt);
-      return WrapWithLimitIfNeeded(std::move(ordered_plan), stmt);
+      auto final_plan = WrapWithLimitIfNeeded(std::move(ordered_plan), stmt);
+      AnnotatePlanShardRouting(final_plan.get());
+      return final_plan;
     }
 
     std::string left_table = join->left->name;
@@ -450,7 +456,9 @@ std::unique_ptr<planner::AbstractPlan> StatementTranslator::TranslateSelect(cons
 
     auto grouped_plan = WrapWithGroupByIfNeeded(std::move(join_plan), stmt);
     auto ordered_plan = WrapWithOrderByIfNeeded(std::move(grouped_plan), stmt);
-    return WrapWithLimitIfNeeded(std::move(ordered_plan), stmt);
+    auto final_plan = WrapWithLimitIfNeeded(std::move(ordered_plan), stmt);
+    AnnotatePlanShardRouting(final_plan.get());
+    return final_plan;
   }
 
   // Handle cross-product (comma-separated tables in FROM clause):
@@ -521,7 +529,9 @@ std::unique_ptr<planner::AbstractPlan> StatementTranslator::TranslateSelect(cons
 
       auto grouped_plan = WrapWithGroupByIfNeeded(std::move(join_plan), stmt);
       auto ordered_plan = WrapWithOrderByIfNeeded(std::move(grouped_plan), stmt);
-      return WrapWithLimitIfNeeded(std::move(ordered_plan), stmt);
+      auto final_plan = WrapWithLimitIfNeeded(std::move(ordered_plan), stmt);
+      AnnotatePlanShardRouting(final_plan.get());
+      return final_plan;
     }
 
     // Extract the two table names
@@ -699,7 +709,9 @@ std::unique_ptr<planner::AbstractPlan> StatementTranslator::TranslateSelect(cons
     // Wrap in GROUP BY, ORDER BY, then LIMIT
     auto grouped_plan = WrapWithGroupByIfNeeded(std::move(join_plan), stmt);
     auto ordered_plan = WrapWithOrderByIfNeeded(std::move(grouped_plan), stmt);
-    return WrapWithLimitIfNeeded(std::move(ordered_plan), stmt);
+    auto final_plan = WrapWithLimitIfNeeded(std::move(ordered_plan), stmt);
+    AnnotatePlanShardRouting(final_plan.get());
+    return final_plan;
   }
 
   // Get table name for simple (non-JOIN) queries
@@ -771,7 +783,128 @@ std::unique_ptr<planner::AbstractPlan> StatementTranslator::TranslateSelect(cons
   // Wrap in GROUP BY, ORDER BY, then LIMIT
   auto grouped_plan = WrapWithGroupByIfNeeded(std::move(scan_plan), stmt);
   auto ordered_plan = WrapWithOrderByIfNeeded(std::move(grouped_plan), stmt);
-  return WrapWithLimitIfNeeded(std::move(ordered_plan), stmt);
+  auto final_plan = WrapWithLimitIfNeeded(std::move(ordered_plan), stmt);
+  AnnotatePlanShardRouting(final_plan.get());
+  return final_plan;
+}
+
+void StatementTranslator::AddRoutedGroupsForScan(
+    const std::string& table_name,
+    const planner::PredicateExpression* predicate,
+    std::set<uint64_t>& out_groups) const {
+  if (server_partitioner_ == nullptr || table_name.empty() || num_groups_ <= 1 || num_shards_ <= 1) {
+    return;
+  }
+
+  std::string routing_query = "SELECT * FROM " + table_name;
+  if (predicate != nullptr) {
+    const std::string pred = predicate->ToString();
+    if (!pred.empty()) {
+      routing_query += " WHERE " + pred;
+    } else {
+      // no predicate, return
+      return;
+    }
+  } else {
+    // no predicate, return.
+    return;
+  }
+
+  const std::vector<int> empty_txn_groups;
+  uint64_t shard = (*server_partitioner_)(
+      table_name,
+      routing_query,
+      num_shards_,
+      static_cast<int>(local_group_),
+      empty_txn_groups,
+      false);
+
+  if (shard == kAllShardsPartition) {
+    for (uint64_t g = 0; g < num_groups_; ++g) {
+      out_groups.insert(g);
+    }
+    return;
+  }
+
+  out_groups.insert(shard % num_groups_);
+}
+
+void StatementTranslator::AnnotatePlanShardRouting(planner::AbstractPlan* plan) const {
+  if (plan == nullptr) {
+    return;
+  }
+
+  std::set<uint64_t> groups;
+  for (const auto& child : plan->GetChildren()) {
+    AnnotatePlanShardRouting(child.get());
+    if (child && child->HasRoutedGroups()) {
+      const auto& child_groups = child->GetRoutedGroups();
+      groups.insert(child_groups.begin(), child_groups.end());
+    }
+  }
+
+  using planner::PlanType;
+  switch (plan->GetType()) {
+    case PlanType::SeqScan: {
+      const auto* seq_scan = dynamic_cast<const planner::SeqScanPlan*>(plan);
+      if (seq_scan != nullptr) {
+        AddRoutedGroupsForScan(
+            seq_scan->GetTableName(),
+            seq_scan->GetPredicateExpression(),
+            groups);
+      }
+      break;
+    }
+    case PlanType::IndexScan: {
+      const auto* index_scan = dynamic_cast<const planner::IndexScanPlan*>(plan);
+      if (index_scan != nullptr) {
+        AddRoutedGroupsForScan(
+            index_scan->GetTableName(),
+            index_scan->GetPredicate(),
+            groups);
+      }
+      break;
+    }
+    case PlanType::Join: {
+      const auto* join_plan = dynamic_cast<const planner::JoinPlan*>(plan);
+      if (join_plan != nullptr) {
+        if (join_plan->HasLeftChildPlan()) {
+          AnnotatePlanShardRouting(const_cast<planner::AbstractPlan*>(join_plan->GetLeftChildPlan()));
+          const auto* left_child = join_plan->GetLeftChildPlan();
+          if (left_child && left_child->HasRoutedGroups()) {
+            const auto& left_groups = left_child->GetRoutedGroups();
+            groups.insert(left_groups.begin(), left_groups.end());
+          }
+        } else if (!join_plan->GetTable1().empty()) {
+          AddRoutedGroupsForScan(
+              join_plan->GetTable1(),
+              join_plan->GetLeftFilterPredicate(),
+              groups);
+        }
+
+        if (join_plan->HasRightChildPlan()) {
+          AnnotatePlanShardRouting(const_cast<planner::AbstractPlan*>(join_plan->GetRightChildPlan()));
+          const auto* right_child = join_plan->GetRightChildPlan();
+          if (right_child && right_child->HasRoutedGroups()) {
+            const auto& right_groups = right_child->GetRoutedGroups();
+            groups.insert(right_groups.begin(), right_groups.end());
+          }
+        } else if (!join_plan->GetTable2().empty()) {
+          AddRoutedGroupsForScan(
+              join_plan->GetTable2(),
+              join_plan->GetRightFilterPredicate(),
+              groups);
+        }
+      }
+      break;
+    }
+    default:
+      break;
+  }
+
+  if (!groups.empty()) {
+    plan->SetRoutedGroups(std::move(groups));
+  }
 }
 std::unique_ptr<planner::AbstractPlan> StatementTranslator::PlanJoinIfNeeded(std::unique_ptr<planner::AbstractPlan> plan, 
     const hsql::SelectStatement* stmt,

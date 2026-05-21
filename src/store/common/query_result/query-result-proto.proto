@@ -6,6 +6,10 @@ message Field {
 
 message Row {
   repeated Field fields = 1;
+  optional bytes source_txn_digest = 2;
+  optional uint64 source_txn_timestamp = 3;
+  optional uint64 source_txn_id = 4;
+  optional bool source_txn_committed = 5;
 }
 
 // convert to QueryResult in constructor
