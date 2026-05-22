@@ -1251,7 +1251,7 @@ std::string Server::ExecMultiShardQuery(QueryMetaData *query_md, proto::QueryRes
                 //         query_md->retry_version,
                 //         entry.first,
                 //         it->second.c_str(),
-                //         SummarizePayloadForWarning(entry.second, 2, 4).c_str());
+                //         SummarizePayloadForWarning(entry.second, 2, 40).c_str());
                 table_payloads[it->second].push_back(entry.second);
                 table_row_accounting[it->second].second += GetPayloadRowCount(entry.second);
             }
@@ -1268,7 +1268,7 @@ std::string Server::ExecMultiShardQuery(QueryMetaData *query_md, proto::QueryRes
                 //         query_md->retry_version,
                 //         entry.first,
                 //         it->second.c_str(),
-                //         SummarizePayloadForWarning(entry.second, 2, 4).c_str());
+                //         SummarizePayloadForWarning(entry.second, 2, 40).c_str());
                 table_payloads[it->second].push_back(entry.second);
                 table_row_accounting[it->second].second += GetPayloadRowCount(entry.second);
             }

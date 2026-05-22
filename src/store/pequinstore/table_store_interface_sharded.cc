@@ -468,18 +468,6 @@ bool ShardedTableStore::MergeShardResultsAndReExecute(
         }
         dml += ");";
 
-        const uint64_t source_txn_ts = row.has_source_txn_timestamp()
-          ? row.source_txn_timestamp()
-          : query_ts.getTimestamp();
-        const uint32_t source_txn_id = row.has_source_txn_id()
-          ? static_cast<uint32_t>(row.source_txn_id())
-          : static_cast<uint32_t>(query_ts.getID());
-        const std::string source_txn_digest = row.has_source_txn_digest()
-            ? row.source_txn_digest()
-            : "";
-        const bool source_txn_committed = row.has_source_txn_committed()
-            ? row.source_txn_committed()
-            : true;
         // if(!row.has_source_txn_timestamp() || !row.has_source_txn_id() || (!row.has_source_txn_digest() && !row.has_source_txn_committed())) {
         //   Warning("has source ts %i has source id %i has source digest %i",
         //     row.has_source_txn_timestamp(), row.has_source_txn_id(), (row.has_source_txn_digest() || row.has_source_txn_committed()));
@@ -1446,31 +1434,33 @@ bool ShardedTableStore::MergeJoinPayloads(
   SQLResult final_result;
   std::vector<std::pair<int, int>> projected_indices;
   
-  for (size_t p = 0; p < parsed_payloads.size(); ++p) {
-      const auto& parsed = parsed_payloads[p];
-      for (int c = 0; c < parsed.column_names_size(); ++c) {
-          std::string col_name = parsed.column_names(c);
-          
-          bool include = false;
-          if (is_star) {
-              include = true;
-          } else {
-              std::string base_name = col_name;
-              size_t dot_pos = base_name.find('.');
-              if (dot_pos != std::string::npos) {
-                  base_name = base_name.substr(dot_pos + 1);
-              }
-              for (const auto& req : requested_cols) {
+  if (is_star) {
+      for (size_t p = 0; p < parsed_payloads.size(); ++p) {
+          const auto& parsed = parsed_payloads[p];
+          for (int c = 0; c < parsed.column_names_size(); ++c) {
+              projected_indices.push_back({static_cast<int>(p), c});
+              final_result.add_column_names(parsed.column_names(c));
+          }
+      }
+  } else {
+      for (const auto& req : requested_cols) {
+          bool found = false;
+          for (size_t p = 0; p < parsed_payloads.size() && !found; ++p) {
+              const auto& parsed = parsed_payloads[p];
+              for (int c = 0; c < parsed.column_names_size(); ++c) {
+                  std::string col_name = parsed.column_names(c);
+                  std::string base_name = col_name;
+                  size_t dot_pos = base_name.find('.');
+                  if (dot_pos != std::string::npos) {
+                      base_name = base_name.substr(dot_pos + 1);
+                  }
                   if (req == base_name || req == col_name) {
-                      include = true;
+                      projected_indices.push_back({static_cast<int>(p), c});
+                      final_result.add_column_names(col_name);
+                      found = true;
                       break;
                   }
               }
-          }
-          
-          if (include) {
-              projected_indices.push_back({p, c});
-              final_result.add_column_names(col_name);
           }
       }
   }
@@ -1480,13 +1470,9 @@ bool ShardedTableStore::MergeJoinPayloads(
       for (const auto& loc : projected_indices) {
           const auto& parsed = parsed_payloads[loc.first];
           if (r < static_cast<size_t>(parsed.rows_size())) {
-              new_row->add_fields()->CopyFrom(parsed.rows(r).fields(loc.second));
+              new_row->add_fields()->set_data(parsed.rows(r).fields(loc.second).data());
           } else {
-              if (parsed.rows_size() > 0) {
-                 new_row->add_fields()->CopyFrom(parsed.rows(0).fields(loc.second));
-              } else {
-                 new_row->add_fields()->set_data("");
-              }
+              Panic("Row out of range %lu for size %lu", r, parsed.rows_size());
           }
       }
   }

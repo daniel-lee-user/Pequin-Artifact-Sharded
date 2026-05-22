@@ -54,7 +54,7 @@ store/benchmark/async/benchmark --config_path $CONFIG --num_groups $NUM_GROUPS \
     --protocol_mode $PROTOCOL --num_keys $NUM_KEYS_IN_DB --benchmark $BENCHMARK --sql_bench=$SQL_BENCH --data_file_path $FILE_PATH --num_ops_txn $NUM_OPS_TX \
     --exp_duration $DURATION --client_id $i --num_client_hosts $CLIENTS --warmup_secs 0 --cooldown_secs 0 --partitioner=$PARTITIONER \
     --key_selector zipf --zipf_coefficient $ZIPF --indicus_key_path $KEY_PATH --use_reflexive_query=false --pequin_query_cache_read_set=false \
-    --pequin_use_common_coordinator=true &> ./0_local_test_outputs/client-$i.out &
+    --pequin_use_common_coordinator=false &> ./0_local_test_outputs/client-$i.out &
 done;
 
 #valgrind
@@ -64,7 +64,7 @@ store/benchmark/async/benchmark --config_path $CONFIG --num_groups $NUM_GROUPS \
   --num_ops_txn $NUM_OPS_TX --exp_duration $DURATION --client_id 0 --num_client_hosts $CLIENTS --warmup_secs 0 \
   --cooldown_secs 0 --key_selector zipf --zipf_coefficient $ZIPF --use_reflexive_query=false --partitioner=$PARTITIONER \
   --stats_file "stats-0.json" --indicus_key_path $KEY_PATH --pequin_query_cache_read_set=false \
-  --pequin_use_common_coordinator=true &> ./0_local_test_outputs/client-0.out &
+  --pequin_use_common_coordinator=false &> ./0_local_test_outputs/client-0.out &
 
 
 sleep $((DURATION+4))

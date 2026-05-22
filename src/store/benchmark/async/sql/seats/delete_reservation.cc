@@ -167,8 +167,10 @@ transaction_status_t SQLDeleteReservation::Execute(SyncClient &client) {
     
     //Remove booking from cache
     auto &seats = profile.getSeatsBitSet(f_id);
-    if(seat >= 0 && seat < seats.size()) {
+    if(seat-1 >= 0 && seat-1 < seats.size()) {
         seats[seat-1] = 0;
+    } else {
+        Panic("SEATS IS NOT IN BOUNDS %lu seat size %lu flight ID %lu", seat, seats.size(), f_id);
     }
     //profile.deleteCustomerBooking(c_id, f_id);
 
