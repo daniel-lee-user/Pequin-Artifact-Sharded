@@ -196,8 +196,9 @@ class IndicusCodebase(ExperimentCodebase):
 
             if 'use_common_coordinator' in config['replication_protocol_settings']:
                 client_command += " --pequin_use_common_coordinator=%s" % str(config['replication_protocol_settings']['use_common_coordinator']).lower()
-
-         
+            
+            if 'add_col_quotes' in config['replication_protocol_settings']:
+                client_command += " --pequin_add_col_quotes=%s" % str(config['replication_protocol_settings']['add_col_quotes']).lower()
         
 
         if config['replication_protocol'] == 'pbft' or config['replication_protocol'] == 'hotstuff' or config['replication_protocol'] == 'bftsmart' or config['replication_protocol'] == 'augustus':
@@ -615,6 +616,8 @@ class IndicusCodebase(ExperimentCodebase):
                 replica_command += " --pequin_ignore_subquery_confirmation=%s" % str(config['replication_protocol_settings']['ignore_subquery_confirmation']).lower()
             if 'use_client_shard_data' in config['replication_protocol_settings']:
                 replica_command += " --pequin_use_client_shard_data=%s" % str(config['replication_protocol_settings']['use_client_shard_data']).lower()
+            if 'add_col_quotes' in config['replication_protocol_settings']:
+                client_command += " --pequin_add_col_quotes=%s" % str(config['replication_protocol_settings']['add_col_quotes']).lower()
 
         if config['replication_protocol'] == 'crdb':
             if 'sign_messages' in config['replication_protocol_settings']:

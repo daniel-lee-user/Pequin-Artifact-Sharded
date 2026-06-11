@@ -2,30 +2,30 @@
 
 CLIENTS=5
 F=1
-NUM_GROUPS=2
-CONFIG="0_local_test_outputs/configs/shard-r6-g2.config"
+NUM_GROUPS=1
+CONFIG="0_local_test_outputs/configs/shard-r6.config"
 PROTOCOL="pequin"
 STORE=${PROTOCOL}store
 DURATION=5
 ZIPF=0.0
-PARTITIONER="seats_sql"
+PARTITIONER="auctionmark_sql"
 NUM_OPS_TX=1
 NUM_KEYS_IN_DB=1
 KEY_PATH="keys"
 
 SQL_BENCH="true"
 
-#BENCHMARK="rw-sql"
-#FILE_PATH="0_local_test_outputs/rw-sql/rw-sql.json"
+# BENCHMARK="rw-sql"
+# FILE_PATH="0_local_test_outputs/rw-sql/rw-sql.json"
 
 #BENCHMARK="tpcc-sql"
 #FILE_PATH="store/benchmark/async/sql/tpcc/sql-tpcc-tables-schema.json"
 
-BENCHMARK="seats-sql"
-FILE_PATH="store/benchmark/async/sql/seats/sql-seats-tables-schema.json"
+# BENCHMARK="seats-sql"
+# FILE_PATH="store/benchmark/async/sql/seats/sql-seats-tables-schema.json"
 
-#BENCHMARK="auctionmark-sql"
-#FILE_PATH="store/benchmark/async/sql/auctionmark/sql-auctionmark-tables-schema.json"
+BENCHMARK="auctionmark-sql"
+FILE_PATH="store/benchmark/async/sql/auctionmark/sql-auctionmark-tables-schema.json"
 
 
 while getopts c:f:g:p:s:d:z:o:k:b: option; do
@@ -52,9 +52,9 @@ for i in `seq 1 $((CLIENTS-1))`; do
 store/benchmark/async/benchmark --config_path $CONFIG --num_groups $NUM_GROUPS \
     --num_shards $NUM_GROUPS \
     --protocol_mode $PROTOCOL --num_keys $NUM_KEYS_IN_DB --benchmark $BENCHMARK --sql_bench=$SQL_BENCH --data_file_path $FILE_PATH --num_ops_txn $NUM_OPS_TX \
-    --exp_duration $DURATION --client_id $i --num_client_hosts $CLIENTS --warmup_secs 0 --cooldown_secs 0 --partitioner=$PARTITIONER \
-    --key_selector zipf --zipf_coefficient $ZIPF --indicus_key_path $KEY_PATH --use_reflexive_query=false --pequin_query_cache_read_set=false \
-    --pequin_use_common_coordinator=false &> ./0_local_test_outputs/client-$i.out &
+    --exp_duration $DURATION --client_id $i --num_client_hosts $CLIENTS --warmup_secs 0 --cooldown_secs 0 \
+    --key_selector zipf --zipf_coefficient $ZIPF --indicus_key_path $KEY_PATH --use_reflexive_query=false --pequin_add_col_quotes=true \
+    --pequin_query_cache_read_set=false --pequin_use_common_coordinator=false &> ./0_local_test_outputs/client-$i.out &
 done;
 
 #valgrind
@@ -62,7 +62,7 @@ done;
 store/benchmark/async/benchmark --config_path $CONFIG --num_groups $NUM_GROUPS \
   --num_shards $NUM_GROUPS --protocol_mode $PROTOCOL --num_keys $NUM_KEYS_IN_DB --benchmark $BENCHMARK --sql_bench=$SQL_BENCH --data_file_path $FILE_PATH \
   --num_ops_txn $NUM_OPS_TX --exp_duration $DURATION --client_id 0 --num_client_hosts $CLIENTS --warmup_secs 0 \
-  --cooldown_secs 0 --key_selector zipf --zipf_coefficient $ZIPF --use_reflexive_query=false --partitioner=$PARTITIONER \
+  --cooldown_secs 0 --key_selector zipf --zipf_coefficient $ZIPF --use_reflexive_query=false --pequin_add_col_quotes=true \
   --stats_file "stats-0.json" --indicus_key_path $KEY_PATH --pequin_query_cache_read_set=false \
   --pequin_use_common_coordinator=false &> ./0_local_test_outputs/client-0.out &
 

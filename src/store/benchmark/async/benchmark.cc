@@ -463,6 +463,7 @@ DEFINE_bool(pequin_use_semantic_cc, true, "use SemanticCC"); //Non-semantic mode
 DEFINE_bool(pequin_use_active_read_set, true, "store only keys that are Active w.r.t. to query predicate");
 
 DEFINE_bool(pequin_use_common_coordinator, false, "set coordinator of multi shard query as shard that is most involved in query");
+DEFINE_bool(pequin_add_col_quotes, false, "Use column quotes for insert");
 
 ///////////////////////////////////////////////////////////
 
@@ -659,13 +660,15 @@ const std::string partitioner_args[] = {
   "warehouse",
   "rw_sql",
   "seats_sql",
+  "auctionmark_sql"
 };
 const partitioner_t parts[] {
   DEFAULT,
   WAREHOUSE_DIST_ITEMS,
   WAREHOUSE,
   RW_SQL,
-  SEATS_SQL
+  SEATS_SQL,
+  AUCTIONMARK_SQL
 };
 static bool ValidatePartitioner(const char* flagname,
     const std::string &value) {
@@ -1193,6 +1196,12 @@ int main(int argc, char **argv) {
       part = new SeatsSQLPartitioner(rand);
       break;
     }
+    case AUCTIONMARK_SQL:
+    {
+      UW_ASSERT(benchMode == BENCH_AUCTIONMARK_SQL);
+      part = new AuctionMarkSQLPartitioner(rand);
+      break;
+    }
     default:
       NOT_REACHABLE();
   }
@@ -1594,7 +1603,8 @@ int main(int argc, char **argv) {
                                                  FLAGS_pequin_use_semantic_cc,
                                                  FLAGS_pequin_use_active_read_set,
                                                  0UL, 0UL, //monotonicity grace (first & second)
-                                                 false, 1000UL, 5000UL, 0UL); // query profiling & left join rows (server-side settings)
+                                                 false, 1000UL, 5000UL, 0UL,// query profiling & left join rows (server-side settings)
+                                                 FLAGS_pequin_add_col_quotes); // reflexive query also ensures no cols in quotes. TODO: Change to separate parameter
 
         pequinstore::Parameters params(FLAGS_indicus_sign_messages,
                                         FLAGS_indicus_validate_proofs, FLAGS_indicus_hash_digest,
@@ -1925,7 +1935,8 @@ int main(int argc, char **argv) {
           bench = new auctionmark::AuctionMarkClient( *syncClient, *tport, profile_file_path, FLAGS_benchbase_scale_factor,
               clientId, client_total, FLAGS_num_requests, FLAGS_exp_duration, FLAGS_delay,
               FLAGS_warmup_secs, FLAGS_cooldown_secs, FLAGS_tput_interval,
-              FLAGS_abort_backoff, FLAGS_retry_aborted, FLAGS_max_backoff, FLAGS_max_attempts, FLAGS_message_timeout);
+              FLAGS_abort_backoff, FLAGS_retry_aborted, FLAGS_max_backoff, FLAGS_max_attempts, FLAGS_message_timeout,
+              FLAGS_use_reflexive_query);
           break;
         }
       case BENCH_TPCCH_SQL: {

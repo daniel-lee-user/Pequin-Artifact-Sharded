@@ -417,6 +417,8 @@ DEFINE_bool(pequin_use_client_shard_data, false, "use client shard data instead 
 DEFINE_uint64(pequin_query_profiling_report_every, 1000, "print query profiling summary every N queries");
 DEFINE_uint64(pequin_query_profiling_slow_threshold_us, 5000, "log query text when latency exceeds this threshold (microseconds)");
 
+DEFINE_bool(pequin_add_col_quotes, false, "Use column quotes for insert");
+
 //Baseline settings
 DEFINE_string(bftsmart_codebase_dir, "", "path to directory containing bftsmart configurations");
 
@@ -865,7 +867,8 @@ int main(int argc, char **argv) {
                                                  FLAGS_pequin_enable_query_profiling,
                                                  FLAGS_pequin_query_profiling_report_every,
                                                  FLAGS_pequin_query_profiling_slow_threshold_us,
-                                                 FLAGS_pequin_left_join_threshold);
+                                                 FLAGS_pequin_left_join_threshold,
+                                                 FLAGS_pequin_add_col_quotes); // param to enable quotes around values when transforming insert statement. TODO: Set via independent parameter.
 
       pequinstore::Parameters params(FLAGS_indicus_sign_messages,
                                       FLAGS_indicus_validate_proofs, FLAGS_indicus_hash_digest,
