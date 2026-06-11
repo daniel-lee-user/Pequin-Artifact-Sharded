@@ -347,7 +347,8 @@ std::unique_ptr<planner::AbstractPlan> ScanPlanFactory::CreateScanPlan(
     std::vector<std::string> projection_columns,
     std::vector<std::unique_ptr<planner::AbstractPlan>> children,
   const planner::PredicateExpression* transitive_context,
-  uint64_t left_probe_nlj_threshold) {
+  uint64_t left_probe_nlj_threshold,
+  const std::unordered_map<std::string, type::Value>* runtime_bound_values) {
 
   if (!catalog) {
     return std::make_unique<planner::SeqScanPlan>(
@@ -373,6 +374,17 @@ std::unique_ptr<planner::AbstractPlan> ScanPlanFactory::CreateScanPlan(
       Debug("Transitive derived predicate for %s: %s", table_name.c_str(), derived->ToString().c_str());
       predicate_expr = AndAppend(std::move(predicate_expr), std::move(derived));
       Debug("Final merged predicate for %s: %s", table_name.c_str(), predicate_expr->ToString().c_str());
+    }
+  }
+
+  if (runtime_bound_values != nullptr && !runtime_bound_values->empty()) {
+    for (const auto& [column_name, value] : *runtime_bound_values) {
+      predicate_expr = AndAppend(
+          std::move(predicate_expr),
+          std::make_unique<planner::ComparisonExpression>(
+              planner::PredicateExprType::COMPARE_EQUAL,
+              column_name,
+              value.Copy()));
     }
   }
 

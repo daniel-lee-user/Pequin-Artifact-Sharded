@@ -99,6 +99,14 @@ class StatementTranslator {
       const hsql::SelectStatement* stmt,
       std::unique_ptr<planner::PredicateExpression> where_predicate = nullptr);
 
+    // Extracts join key pairs from a predicate across all combinations of the
+    // given table list. Iterates every (i, j) pair so non-adjacent cross-table
+    // equalities (e.g. ib_buyer_id = u_id) are captured regardless of table order.
+  std::vector<planner::JoinKeyPair> ExtractNWayJoinKeys(
+    const planner::PredicateExpression* predicate,
+    const std::vector<std::string>& table_names,
+    catalog::Catalog* catalog);
+
   // Decompose a WHERE predicate for a two-table join into:
   //  - left_filter:  single-table predicates for left table only
   //  - right_filter: single-table predicates for right table only

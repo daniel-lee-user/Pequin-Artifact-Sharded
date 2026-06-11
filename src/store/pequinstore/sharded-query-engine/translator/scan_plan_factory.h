@@ -3,10 +3,12 @@
 #include <memory>
 #include <set>
 #include <string>
+#include <unordered_map>
 #include <vector>
 #include "../planner/abstract_plan.h"
 #include "../planner/predicate_expression.h"
 #include "../catalog/catalog.h"
+#include "../type/value.h"
 
 namespace sharddb {
 namespace parser {
@@ -35,7 +37,8 @@ class ScanPlanFactory {
       std::vector<std::string> projection_columns = {},
       std::vector<std::unique_ptr<planner::AbstractPlan>> children = {},
       const planner::PredicateExpression* transitive_context = nullptr,
-      uint64_t left_probe_nlj_threshold = 512);
+      uint64_t left_probe_nlj_threshold = 512,
+      const std::unordered_map<std::string, type::Value>* runtime_bound_values = nullptr);
 
  private:
   /**

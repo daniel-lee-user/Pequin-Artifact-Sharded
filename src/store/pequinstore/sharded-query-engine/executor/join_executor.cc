@@ -7,6 +7,7 @@
 #include "nested_loop_join_executor.h"
 #include "join_predicate_util.h"
 #include "scan_result_materializer.h"
+#include "../translator/scan_plan_factory.h"
 #include "../type/value_factory.h"
 #include "../planner/index_scan_plan.h"
 #include "../planner/seq_scan_plan.h"
@@ -293,7 +294,7 @@ const storage::Row *ResolveRowForColumn(
       }
     }
     return nullptr;
-  }
+}
 
   const storage::Row *resolved = nullptr;
   for (size_t i = 0; i < entries.size(); ++i) {
@@ -584,6 +585,251 @@ bool ProbeInnerByOuterRows(
   return true;
 }
 
+bool IsPrimaryKeyScanPlan(const planner::AbstractPlan* plan,
+                          const catalog::TableEntry* entry) {
+  if (!plan || !entry) return false;
+  const std::string pk_index_name = entry->GetName() + "_pk";
+  if (plan->GetType() == planner::PlanType::IndexScan) {
+    const auto* index_plan = static_cast<const planner::IndexScanPlan*>(plan);
+    return index_plan->GetIndexName() == pk_index_name;
+  }
+  if (plan->GetType() == planner::PlanType::SeqScan) {
+    const auto* seq_plan = static_cast<const planner::SeqScanPlan*>(plan);
+    const auto* pred = seq_plan->GetPredicateExpression();
+    if (!pred) return false;
+    std::unordered_map<std::string, type::Value> equality_constants;
+    CollectEqualityConstants(pred, equality_constants);
+    for (uint32_t pk_col : entry->GetPrimaryKeyColumns()) {
+      const auto& col_name = entry->GetSchema()->GetColumns()[pk_col].name;
+      if (equality_constants.find(col_name) == equality_constants.end()) {
+        return false;
+      }
+    }
+    return true;
+  }
+  return false;
+}
+
+void AddAllColumnBindings(
+    catalog::TableEntry* entry,
+    const JoinRowData& row,
+    std::unordered_map<std::string, type::Value>& bound_values) {
+
+  if (!entry || !row.row_ptr) return;
+  const auto* schema = entry->GetSchema();
+  if (!schema) return;
+
+  const auto& cols = schema->GetColumns();
+  for (uint32_t i = 0; i < static_cast<uint32_t>(cols.size()); ++i) {
+    // Only overwrite if not already bound — earlier tables in the join
+    // order take precedence, matching SQL left-to-right scoping.
+    if (bound_values.find(cols[i].name) == bound_values.end()) {
+      bound_values[cols[i].name] = row.row_ptr->GetValue(i).Copy();
+    }
+  }
+}
+
+
+void AddPrimaryKeyBindings(
+    catalog::TableEntry* entry,
+    const JoinRowData& row,
+    std::unordered_map<std::string, type::Value>& bound_values) {
+
+  if (!entry || !row.row_ptr) return;
+  const auto* schema = entry->GetSchema();
+  if (!schema) return;
+
+  for (uint32_t pk_col : entry->GetPrimaryKeyColumns()) {
+    const std::string& col_name = schema->GetColumns()[pk_col].name;
+    bound_values[col_name] = row.row_ptr->GetValue(pk_col).Copy();
+  }
+}
+
+std::unordered_map<std::string, type::Value> BuildRuntimeBindingsForTable(
+    catalog::TableEntry* entry,
+    const std::vector<planner::JoinKeyPair>& join_keys,
+    const std::unordered_map<std::string, type::Value>& bound_values) {
+
+  std::unordered_map<std::string, type::Value> result;
+  if (!entry || bound_values.empty()) return result;
+
+  const auto* schema = entry->GetSchema();
+  if (!schema) return result;
+
+  // Build a set of this table's column names for fast membership check.
+  std::unordered_set<std::string> this_table_cols;
+  for (const auto& col : schema->GetColumns()) {
+    this_table_cols.insert(col.name);
+  }
+
+  // 1. Direct matches: a bound column name matches one of this table's columns.
+  //    e.g. bound_values has "i_id" and this table also has "i_id".
+  for (const auto& [col_name, val] : bound_values) {
+    if (this_table_cols.count(col_name)) {
+      result[col_name] = val.Copy();
+    }
+  }
+
+  // 2. Join-key bridged matches: a bound value from the left side of a join
+  //    key pair maps to this table's column via the right side.
+  //    e.g. join key imb_ib_id = ib_id, bound_values has imb_ib_id=X →
+  //    inject ib_id=X for this table.
+  for (const auto& kp : join_keys) {
+    // Case A: bound value is on the left column, target is right column.
+    if (this_table_cols.count(kp.right_column)) {
+      auto it = bound_values.find(kp.left_column);
+      if (it != bound_values.end()) {
+        result[kp.right_column] = it->second.Copy();
+      }
+    }
+    // Case B: bound value is on the right column, target is left column.
+    if (this_table_cols.count(kp.left_column)) {
+      auto it = bound_values.find(kp.right_column);
+      if (it != bound_values.end()) {
+        result[kp.left_column] = it->second.Copy();
+      }
+    }
+  }
+
+  return result;
+}
+
+std::unique_ptr<planner::AbstractPlan> BuildAugmentedScanPlan(
+    catalog::Catalog* catalog,
+    const planner::AbstractPlan* child_plan,
+    catalog::TableEntry* entry,
+    const std::unordered_map<std::string, type::Value>& runtime_bindings,
+    const planner::PredicateExpression* transitive_context,
+    uint64_t left_probe_nlj_threshold) {
+
+  if (!entry) return nullptr;
+  const std::string& table_name = entry->GetName();
+
+  // Extract the existing predicate and projection from the child plan (if any).
+  std::unique_ptr<planner::PredicateExpression> base_predicate;
+  std::vector<std::string> projection_columns;
+
+  if (child_plan) {
+    if (child_plan->GetType() == planner::PlanType::IndexScan) {
+      const auto* p = static_cast<const planner::IndexScanPlan*>(child_plan);
+      if (p->GetPredicate()) {
+        base_predicate = p->GetPredicate()->Clone();
+      }
+      projection_columns = p->GetProjectionColumns();
+    } else if (child_plan->GetType() == planner::PlanType::SeqScan) {
+      const auto* p = static_cast<const planner::SeqScanPlan*>(child_plan);
+      if (p->GetPredicateExpression()) {
+        base_predicate = p->GetPredicateExpression()->Clone();
+      }
+      projection_columns = p->GetProjectionColumns();
+    }
+  }
+
+  // Delegate to the factory; it will:
+  //   - apply transitive predicate derivation (if transitive_context given)
+  //   - inject the runtime bindings as extra COMPARE_EQUAL conjuncts
+  //   - score all indexes and pick the best one (or fall back to SeqScan)
+  return parser::ScanPlanFactory::CreateScanPlan(
+      catalog,
+      table_name,
+      std::move(base_predicate),
+      std::move(projection_columns),
+      {},                         // no sub-children needed here
+      transitive_context,
+      left_probe_nlj_threshold,
+      runtime_bindings.empty() ? nullptr : &runtime_bindings);
+}
+
+// ---------------------------------------------------------------------------
+// StateMatchesJoinKeys
+// ---------------------------------------------------------------------------
+// After scanning a new row for `table_idx`, verify that it is consistent with
+// all previously joined rows in `state` via the declared join key pairs.
+// This is the cross-table equality check for the N-way join: for every key
+// pair (left_col = right_col), if both sides have been materialised so far,
+// their values must agree.
+//
+// `selected` holds pointers into the current state's rows, indexed by table
+// position.  `candidate` is the freshly scanned row for `table_idx`.
+// ---------------------------------------------------------------------------
+bool StateMatchesJoinKeys(
+    const std::vector<catalog::TableEntry*>& entries,
+    const std::vector<const JoinRowData*>& selected,   // indexed by table_idx
+    size_t candidate_table_idx,
+    const JoinRowData& candidate,
+    const std::vector<planner::JoinKeyPair>& join_keys) {
+
+  if (join_keys.empty()) return true;
+
+  // Build a quick name→(table_idx, col_idx) lookup for every column that
+  // appears in any join key pair, across all tables processed so far.
+  // We only need to verify pairs that involve the new candidate table.
+  auto resolve = [&](const std::string& col_name,
+                     size_t for_table_idx) -> std::pair<const storage::Row*, int> {
+    auto* entry = entries[for_table_idx];
+    if (!entry) return {nullptr, -1};
+    int idx = entry->GetSchema()->GetColumnIndex(col_name);
+    if (idx < 0) return {nullptr, -1};
+    const JoinRowData* rd = (for_table_idx == candidate_table_idx)
+                                ? &candidate
+                                : selected[for_table_idx];
+    if (!rd || !rd->row_ptr) return {nullptr, -1};
+    return {rd->row_ptr, idx};
+  };
+
+  for (const auto& kp : join_keys) {
+    // Find which table owns the left column and which owns the right column.
+    int left_table_idx = -1;
+    int right_table_idx = -1;
+    int left_col_idx = -1;
+    int right_col_idx = -1;
+
+    for (size_t i = 0; i < entries.size(); ++i) {
+      // Only consider tables that have been scanned (have a row in `selected`
+      // or are the current candidate).
+      bool has_row = (i == candidate_table_idx) ||
+                     (i < selected.size() && selected[i] != nullptr);
+      if (!has_row) continue;
+
+      auto* schema = entries[i]->GetSchema();
+      if (!schema) continue;
+
+      int l = schema->GetColumnIndex(kp.left_column);
+      int r = schema->GetColumnIndex(kp.right_column);
+
+      if (l >= 0 && left_table_idx < 0) {
+        left_table_idx = static_cast<int>(i);
+        left_col_idx   = l;
+      }
+      if (r >= 0 && right_table_idx < 0) {
+        right_table_idx = static_cast<int>(i);
+        right_col_idx   = r;
+      }
+    }
+
+    // Only enforce the pair if both sides are now available and at least one
+    // side is the new candidate (otherwise it was already enforced earlier).
+    if (left_table_idx < 0 || right_table_idx < 0) continue;
+    if (left_table_idx == right_table_idx) continue;
+    bool involves_candidate = (left_table_idx  == static_cast<int>(candidate_table_idx) ||
+                               right_table_idx == static_cast<int>(candidate_table_idx));
+    if (!involves_candidate) continue;
+
+    auto [left_row, lc] = resolve(kp.left_column,  static_cast<size_t>(left_table_idx));
+    auto [right_row, rc] = resolve(kp.right_column, static_cast<size_t>(right_table_idx));
+
+    if (!left_row || !right_row || lc < 0 || rc < 0) continue;
+
+    const type::Value& lv = left_row->GetValue(static_cast<uint32_t>(lc));
+    const type::Value& rv = right_row->GetValue(static_cast<uint32_t>(rc));
+    if (lv.CompareEquals(rv) != CmpBool::CmpTrue) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
 }  // namespace
 
 // ====================================================================
@@ -636,178 +882,142 @@ ExecutionResult JoinExecutor::Execute(const QueryContext& context) {
           "3+ table join currently supports INNER JOIN only"));
     }
 
-    std::vector<catalog::TableEntry *> entries;
-    std::vector<std::vector<JoinRowData>> all_rows;
-    entries.reserve(2 + plan_->GetChildren().size());
-    all_rows.reserve(2 + plan_->GetChildren().size());
+    const auto& join_keys = plan_->GetJoinKeys();
+    std::vector<catalog::TableEntry*> ordered_entries;
+    std::vector<const planner::AbstractPlan*> ordered_plans;
+    ordered_entries.reserve(2 + plan_->GetChildren().size());
+    ordered_plans.reserve(2 + plan_->GetChildren().size());
 
-    auto *entry1 = catalog_->GetTable(plan_->GetTable1());
-    auto *entry2 = catalog_->GetTable(plan_->GetTable2());
-    if (!entry1) return ExecutionResult::Error(Status::TableNotFound(plan_->GetTable1()));
-    if (!entry2) return ExecutionResult::Error(Status::TableNotFound(plan_->GetTable2()));
-    entries.push_back(entry1);
-    entries.push_back(entry2);
-    all_rows.emplace_back();
-    all_rows.emplace_back();
+    auto* left_entry = catalog_->GetTable(plan_->GetTable1());
+    auto* right_entry = catalog_->GetTable(plan_->GetTable2());
+    if (!left_entry) return ExecutionResult::Error(Status::TableNotFound(plan_->GetTable1()));
+    if (!right_entry) return ExecutionResult::Error(Status::TableNotFound(plan_->GetTable2()));
 
-    auto append_child_entries_without_scanning = [&](std::vector<catalog::TableEntry *>& out_entries) -> Status {
-      for (const auto &child : plan_->GetChildren()) {
-        std::string table_name;
-        Status st = GetScanChildTableName(child.get(), table_name);
-        if (!st.IsOK()) {
-          return st;
-        }
+    ordered_entries.push_back(left_entry);
+    ordered_entries.push_back(right_entry);
+    ordered_plans.push_back(plan_->HasLeftChildPlan() ? plan_->GetLeftChildPlan() : nullptr);
+    ordered_plans.push_back(plan_->HasRightChildPlan() ? plan_->GetRightChildPlan() : nullptr);
 
-        auto *entry = catalog_->GetTable(table_name);
-        if (!entry) {
-          return Status::TableNotFound(table_name);
-        }
-        out_entries.push_back(entry);
-      }
-      return Status::OK();
-    };
-
-    bool include_purged = context.IsUndoDelete();
-    const auto &version_id = context.GetVersionId();
-
-    auto run_scan_for_side = [&](const planner::AbstractPlan *child_plan,
-                                 catalog::TableEntry *entry,
-                                 const planner::PredicateExpression *fallback_filter,
-                                 std::vector<JoinRowData> &out) {
-      if (child_plan != nullptr) {
-        auto child_exec = CreateChildExecutor(child_plan);
-        if (!child_exec) {
-          return false;
-        }
-        auto result = child_exec->Execute(context);
-        if (!result.IsSuccess()) {
-          return false;
-        }
-        ScanResultMaterializer::Materialize(result, entry, out);
-      } else {
-        Panic("Child plan for join is nullptr");
-        ScanResultMaterializer::MaterializeFromTable(entry->GetTable(),
-            entry->GetSchema(), version_id, include_purged, fallback_filter, out);
-      }
-      return true;
-    };
-
-    if (!run_scan_for_side(plan_->GetLeftChildPlan(), entry1,
-            plan_->GetLeftFilterPredicate(), all_rows[0])) {
-      return ExecutionResult::Error(Status::ExecutionError("Failed to execute left side of join"));
-    }
-    Debug("JoinExecutor 3+ left/base table rows=%zu table=%s",
-      all_rows[0].size(), entry1->GetName().c_str());
-    if (all_rows[0].empty()) {
-      std::vector<catalog::TableEntry *> out_entries = {entry1, entry2};
-      Status st = append_child_entries_without_scanning(out_entries);
-      if (!st.IsOK()) {
-        return ExecutionResult::Error(st);
-      }
-      std::vector<std::pair<std::string, const catalog::TableSchema*>> tables;
-      tables.reserve(out_entries.size());
-      for (auto* e : out_entries) {
-        tables.push_back({e->GetName(), e->GetSchema()});
-      }
-      return BuildEmptyJoinResult(tables, plan_, version_id, context.IsUndoDelete());
-    }
-
-    if (!run_scan_for_side(plan_->GetRightChildPlan(), entry2,
-            plan_->GetRightFilterPredicate(), all_rows[1])) {
-      return ExecutionResult::Error(Status::ExecutionError("Failed to execute right side of join"));
-    }
-    Debug("JoinExecutor 3+ right/base table rows=%zu table=%s",
-      all_rows[1].size(), entry2->GetName().c_str());
-    if (all_rows[1].empty()) {
-      std::vector<catalog::TableEntry *> out_entries = {entry1, entry2};
-      Status st = append_child_entries_without_scanning(out_entries);
-      if (!st.IsOK()) {
-        return ExecutionResult::Error(st);
-      }
-      std::vector<std::pair<std::string, const catalog::TableSchema*>> tables;
-      tables.reserve(out_entries.size());
-      for (auto* e : out_entries) {
-        tables.push_back({e->GetName(), e->GetSchema()});
-      }
-      return BuildEmptyJoinResult(tables, plan_, version_id, context.IsUndoDelete());
-    }
-
-    for (const auto &child : plan_->GetChildren()) {
+    for (const auto& child : plan_->GetChildren()) {
       std::string table_name;
       Status st = GetScanChildTableName(child.get(), table_name);
-      if (!st.IsOK()) {
-        return ExecutionResult::Error(st);
-      }
+      if (!st.IsOK()) return ExecutionResult::Error(st);
 
-      auto *entry = catalog_->GetTable(table_name);
+      auto* entry = catalog_->GetTable(table_name);
       if (!entry) return ExecutionResult::Error(Status::TableNotFound(table_name));
 
-      entries.push_back(entry);
-      all_rows.emplace_back();
-
-      auto child_exec = CreateChildExecutor(child.get());
-      if (!child_exec) {
-        return ExecutionResult::Error(Status::ExecutionError("Failed to create child executor"));
-      }
-      auto child_result = child_exec->Execute(context);
-      if (!child_result.IsSuccess()) {
-        return child_result;
-      }
-      ScanResultMaterializer::Materialize(child_result, entry, all_rows.back());
-      Debug("JoinExecutor 3+ child rows=%zu table=%s child_idx=%zu",
-              all_rows.back().size(),
-              entry->GetName().c_str(),
-              entries.size() - 1);
+      ordered_entries.push_back(entry);
+      ordered_plans.push_back(child.get());
     }
 
-    for (const auto &rows : all_rows) {
-      if (rows.empty()) {
-        std::vector<std::pair<std::string, const catalog::TableSchema*>> tables;
-        tables.reserve(entries.size());
-        for (auto *entry : entries) {
-          tables.push_back({entry->GetName(), entry->GetSchema()});
+    bool include_purged = context.IsUndoDelete();
+    const auto& version_id = context.GetVersionId();
+    std::vector<MultiwayJoinState> states(1);
+
+    for (size_t table_idx = 0; table_idx < ordered_entries.size(); ++table_idx) {
+      auto* entry = ordered_entries[table_idx];
+      const auto* child_plan = ordered_plans[table_idx];
+      if (!entry || !entry->GetSchema()) {
+        return ExecutionResult::Error(Status::ExecutionError("Invalid table entry in multi-table join"));
+      }
+
+      std::vector<MultiwayJoinState> next_states;
+      for (const auto& state : states) {
+        auto runtime_bindings = BuildRuntimeBindingsForTable(entry, join_keys, state.bound_values);
+        for (const auto& [col, val] : runtime_bindings) {
+          Debug("Runtime binding for table %s: %s = %s", entry->GetName().c_str(), col.c_str(), val.ToString().c_str());
         }
-        return BuildEmptyJoinResult(tables, plan_, version_id, context.IsUndoDelete());
-      }
-    }
+        std::unique_ptr<planner::AbstractPlan> augmented_plan;
+        try {
+          augmented_plan = BuildAugmentedScanPlan(
+              catalog_, child_plan, entry, runtime_bindings, nullptr, 256);
+        } catch (const Exception& e) {
+          return ExecutionResult::Error(Status::ExecutionError(e.what()));
+        }
+        if (!augmented_plan) {
+          return ExecutionResult::Error(Status::ExecutionError(
+              "Failed to augment child scan plan in multi-table join"));
+        }
+        auto child_exec = CreateChildExecutor(augmented_plan.get());
+        if (!child_exec) {
+          return ExecutionResult::Error(Status::ExecutionError(
+              "Failed to create child executor for augmented scan"));
+        }
 
-    auto join_metadata = std::make_shared<JoinMetadata>();
-    join_metadata->include_purged = include_purged;
-    for (auto *entry : entries) {
-      join_metadata->AddTable(entry->GetTable(), entry->GetSchema(), entry->GetName());
+
+        auto child_result = child_exec->Execute(context);
+        if (!child_result.IsSuccess()) return child_result;
+
+        std::vector<JoinRowData> scanned_rows;
+        ScanResultMaterializer::Materialize(child_result, entry, scanned_rows);
+        if (scanned_rows.empty()) continue;
+
+        if (state.rows.empty()) {
+          for (const auto& row : scanned_rows) {
+            MultiwayJoinState next_state = state;
+            next_state.rows.push_back(row);
+            AddAllColumnBindings(entry, row, next_state.bound_values);
+            next_states.push_back(std::move(next_state));
+          }
+          continue;
+        }
+
+        std::vector<const JoinRowData*> selected(ordered_entries.size(), nullptr);
+        for (size_t i = 0; i < state.rows.size() && i < selected.size(); ++i) {
+          selected[i] = &state.rows[i];
+        }
+
+        for (const auto& row : scanned_rows) {
+          if (!StateMatchesJoinKeys(ordered_entries, selected, table_idx, row, join_keys)) {
+            continue;
+          }
+          MultiwayJoinState next_state = state;
+          next_state.rows.push_back(row);
+          AddAllColumnBindings(entry, row, next_state.bound_values);
+          next_states.push_back(std::move(next_state));
+        }
+      }
+
+      states = std::move(next_states);
+      if (states.empty()) {
+        std::vector<std::pair<std::string, const catalog::TableSchema*>> tables;
+        tables.reserve(ordered_entries.size());
+        for (auto* table_entry : ordered_entries) {
+          tables.push_back(std::make_pair(table_entry->GetName(), table_entry->GetSchema()));
+        }
+        return BuildEmptyJoinResult(tables, plan_, version_id, include_purged);
+      }
     }
 
     std::vector<JoinTuple> join_tuples;
-    std::vector<const JoinRowData *> selected(entries.size(), nullptr);
-
-    std::function<void(size_t)> dfs = [&](size_t depth) {
-      if (depth == entries.size()) {
-        if (EvaluateNWayPredicate(plan_->GetPredicate(), entries, selected)) {
-          std::vector<std::string> keys;
-          std::vector<std::shared_ptr<const storage::Row>> rows;
-          keys.reserve(selected.size());
-          rows.reserve(selected.size());
-          for (const auto *r : selected) {
-            keys.push_back(r ? r->primary_key : std::string());
-            rows.push_back(r ? r->row_holder : nullptr);
-          }
-          join_tuples.emplace_back(std::move(keys), std::move(rows));
-        }
-        return;
+    std::vector<const JoinRowData*> selected(ordered_entries.size(), nullptr);
+    for (const auto& state : states) {
+      if (state.rows.size() != ordered_entries.size()) continue;
+      for (size_t i = 0; i < state.rows.size(); ++i) {
+        selected[i] = &state.rows[i];
       }
+      if (!EvaluateNWayPredicate(plan_->GetPredicate(), ordered_entries, selected)) continue;
 
-      for (const auto &row : all_rows[depth]) {
-        selected[depth] = &row;
-        dfs(depth + 1);
+      std::vector<std::string> keys;
+      std::vector<std::shared_ptr<const storage::Row>> rows;
+      keys.reserve(state.rows.size());
+      rows.reserve(state.rows.size());
+      for (const auto& row : state.rows) {
+        keys.push_back(row.primary_key);
+        rows.push_back(row.row_holder);
       }
-    };
-    dfs(0);
-    Debug("JoinExecutor 3+ DFS completed: tables=%zu join_tuples=%zu query=%s",
-      entries.size(), join_tuples.size(), context.getQueryStr().c_str());
+      join_tuples.emplace_back(std::move(keys), std::move(rows));
+    }
 
     std::vector<std::string> column_names;
     std::vector<std::string> unqual_column_names;
-    BuildJoinOutputColumns(plan_, entries, column_names, unqual_column_names);
+    BuildJoinOutputColumns(plan_, ordered_entries, column_names, unqual_column_names);
+
+    auto join_metadata = std::make_shared<JoinMetadata>();
+    join_metadata->include_purged = include_purged;
+    for (auto* table_entry : ordered_entries) {
+      join_metadata->AddTable(table_entry->GetTable(), table_entry->GetSchema(), table_entry->GetName());
+    }
 
     auto result = ExecutionResult::SelectSuccessFromJoin(
         std::move(join_tuples),
@@ -815,24 +1025,7 @@ ExecutionResult JoinExecutor::Execute(const QueryContext& context) {
         std::move(column_names),
         std::move(unqual_column_names),
         version_id,
-        context.IsUndoDelete());
-    Debug("JoinExecutor 3+ returning join result: tables=%zu tuples=%zu columns=%zu",
-        entries.size(), result.join_tuples.size(), result.column_names.size());
-
-    if (context.CollectSnapshotSources()) {
-      std::unordered_set<std::string> seen;
-      for (const auto &tuple : result.join_tuples) {
-        for (size_t i = 0; i < tuple.primary_keys.size() && i < entries.size(); ++i) {
-          if (tuple.primary_keys[i].empty()) continue;
-          std::string k = std::to_string(i) + ":" + tuple.primary_keys[i];
-          if (seen.insert(k).second) {
-            result.snapshot_source_rows.push_back({entries[i]->GetTable(), tuple.primary_keys[i]});
-          }
-        }
-      }
-      Debug("JoinExecutor 3+ snapshot sources collected=%zu", result.snapshot_source_rows.size());
-    }
-
+        include_purged);
     return result;
   }
 
@@ -953,7 +1146,7 @@ ExecutionResult JoinExecutor::Execute(const QueryContext& context) {
   if (scan_left_first) {
     scan_left_plain();
     if (left_rows.empty() && CanSkipOtherSideWhenFirstScanEmpty(join_type, true)) {
-      Debug("Join early return: left scan empty and join type allows skipping right scan");
+      Debug("Join early return: left scan empty and join type allows skipping right scan for query %s", context.getQueryStr().c_str());
       return BuildEmptyJoinResult(
           {{table_name_1, schema_1}, {table_name_2, schema_2}},
           plan_,
@@ -973,7 +1166,7 @@ ExecutionResult JoinExecutor::Execute(const QueryContext& context) {
   } else {
     scan_right_plain();
     if (right_rows.empty() && CanSkipOtherSideWhenFirstScanEmpty(join_type, false)) {
-      Debug("Join early return: right scan empty and join type allows skipping left scan");
+      Debug("Join early return: right scan empty and join type allows skipping left scan for query %s", context.getQueryStr().c_str());
       return BuildEmptyJoinResult(
           {{table_name_1, schema_1}, {table_name_2, schema_2}},
           plan_,
@@ -1064,6 +1257,7 @@ ExecutionResult JoinExecutor::Execute(const QueryContext& context) {
 
   if(left_rows.size() == 0 || right_rows.size() == 0) {
     // should return empty result right away... unless it's a sharded join with data movement
+    Debug("Empty join result for query %s", context.getQueryStr().c_str());
     return BuildEmptyJoinResult(
         {{table_name_1, schema_1}, {table_name_2, schema_2}},
       plan_,

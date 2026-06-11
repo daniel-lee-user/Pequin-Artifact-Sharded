@@ -79,10 +79,12 @@ ExecutionResult LimitExecutor::Execute(const QueryContext& context) {
       child_result.result_rows.push_back(ResultRow::FromValues(std::move(row_vals)));
     }
     child_result.rows_affected = child_result.result_rows.size();
+    Debug("Limit executed for query %s", context.getQueryStr().c_str());
   }
 
   if(child_result.result_rows.size() == 0) {
     // empty child result
+    Debug("Limit is empty for query %s", context.getQueryStr().c_str());
     return std::move(child_result);
   }
 

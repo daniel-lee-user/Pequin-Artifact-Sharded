@@ -57,7 +57,7 @@ ExecutionResult InsertExecutor::Execute(const QueryContext& context) {
       }
     } else {
       // No column names specified - values must match schema order
-      if (row_values.size() != schema->GetColumnCount()) {
+      if (row_values.size() > schema->GetColumnCount()) {
         return ExecutionResult::Error(
             Status::SchemaMismatch("Value count (" + std::to_string(row_values.size()) + 
                                   ") does not match column count (" + 
@@ -67,6 +67,10 @@ ExecutionResult InsertExecutor::Execute(const QueryContext& context) {
       // Copy each value
       for (const auto& val : row_values) {
         full_row.push_back(val.Copy());
+      }
+      // if there are extra values not specified in insert, add them as nulls
+      for (size_t i = row_values.size(); i < schema->GetColumnCount(); ++i) {
+        full_row.push_back(type::ValueFactory::GetNullValueByType(schema->GetColumns()[i].type));
       }
     }
 

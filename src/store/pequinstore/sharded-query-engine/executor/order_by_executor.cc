@@ -81,13 +81,14 @@ ExecutionResult OrderByExecutor::Execute(const QueryContext& context) {
       child_result.result_rows.push_back(ResultRow::FromValues(std::move(row_vals)));
     }
     child_result.rows_affected = child_result.result_rows.size();
+    Debug("Order by executed for query %s", context.getQueryStr().c_str());
   }
 
   if(child_result.result_rows.size() == 0) {
     // empty result
+    Debug("EMPTY RESULT for query %s", context.getQueryStr().c_str());
     return child_result;
   }
-
   // Get column indices for ordering
   const auto& column_names = child_result.column_names;
   std::vector<std::pair<size_t, planner::OrderByDirection>> order_specs;

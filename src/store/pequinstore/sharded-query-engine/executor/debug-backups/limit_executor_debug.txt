@@ -1,0 +1,159 @@
+#include "limit_executor.h"
+#include "seq_scan_executor.h"
+#include "index_scan_executor.h"
+#include "order_by_executor.h"
+#include "join_executor.h"
+#include "../planner/seq_scan_plan.h"
+#include "../planner/index_scan_plan.h"
+#include "../planner/order_by_plan.h"
+#include "../planner/join_plan.h"
+#include <algorithm>
+#include <cstdint>
+#include <iostream>
+#include <sstream>
+
+namespace sharddb {
+namespace executor {
+
+ExecutionResult LimitExecutor::Execute(const QueryContext& context) {
+  if (!plan_) {
+    return ExecutionResult::Error(Status::ExecutionError("Invalid LIMIT plan"));
+  }
+
+  // Get LIMIT and OFFSET values
+  uint64_t limit = plan_->GetLimitAmount();
+  uint64_t offset = plan_->GetOffsetAmount();
+
+  // Execute child plan first
+  const auto& children = plan_->GetChildren();
+  if (children.empty()) {
+    return ExecutionResult::Error(Status::ExecutionError("LIMIT plan has no child plan"));
+  }
+
+  // Create executor for child plan
+  const auto* child_plan = children[0].get();
+  std::unique_ptr<AbstractExecutor> child_executor;
+
+  switch (child_plan->GetType()) {
+    case planner::PlanType::SeqScan: {
+      const auto* seq_scan_plan = static_cast<const planner::SeqScanPlan*>(child_plan);
+      child_executor = std::make_unique<SeqScanExecutor>(seq_scan_plan, catalog_);
+      break;
+    }
+    case planner::PlanType::IndexScan: {
+      const auto* index_scan_plan = static_cast<const planner::IndexScanPlan*>(child_plan);
+      child_executor = std::make_unique<IndexScanExecutor>(index_scan_plan, catalog_);
+      break;
+    }
+    case planner::PlanType::OrderBy: {
+      const auto* order_by_plan = static_cast<const planner::OrderByPlan*>(child_plan);
+      child_executor = std::make_unique<OrderByExecutor>(order_by_plan, catalog_);
+      break;
+    }
+    case planner::PlanType::Join: {
+      const auto* join_plan = static_cast<const planner::JoinPlan*>(child_plan);
+      child_executor = std::make_unique<JoinExecutor>(join_plan, catalog_);
+      break;
+    }
+    // Add other plan types as needed
+    default:
+      return ExecutionResult::Error(Status::ExecutionError(
+          "LIMIT does not support this child plan type yet"));
+  }
+
+  // Execute child plan
+  ExecutionResult child_result = child_executor->Execute(context);
+  const bool coord_tmp_debug = context.getQueryStr().find("coord_tmp_") != std::string::npos;
+  
+  if (!child_result.IsSuccess()) {
+    return child_result;  // Propagate error
+  }
+
+  if (coord_tmp_debug) {
+    Debug("[Limit Debug] Child result before LIMIT: is_join=%d tuples=%zu rows=%zu cols=%zu",
+            child_result.IsJoinResult(),
+            child_result.join_tuples.size(),
+            child_result.result_rows.size(),
+            child_result.column_names.size());
+    if (child_result.IsJoinResult() && !child_result.join_tuples.empty()) {
+      const auto& t0 = child_result.join_tuples.front();
+      const std::string left_pk = (t0.primary_keys.size() > 0) ? t0.primary_keys[0] : "";
+      const std::string right_pk = (t0.primary_keys.size() > 1) ? t0.primary_keys[1] : "";
+      Debug("[Limit Debug] Child first join tuple PKs: left_pk=%s right_pk=%s",
+              left_pk.c_str(),
+              right_pk.c_str());
+    }
+  }
+
+  // For join results, materialize into result_rows first.
+  if (child_result.is_join_result && child_result.join_metadata) {
+    auto materialized = child_result.MaterializeJoinResult();
+    if (coord_tmp_debug) {
+      Debug("[Limit Debug] Materialized join rows=%zu", materialized.size());
+      if (!materialized.empty()) {
+        std::ostringstream row_sample;
+        row_sample << "[";
+        const size_t cols_to_print = std::min<size_t>(materialized[0].size(), 8);
+        for (size_t c = 0; c < cols_to_print; ++c) {
+          if (c > 0) {
+            row_sample << ", ";
+          }
+          row_sample << materialized[0][c].ToString();
+        }
+        if (materialized[0].size() > cols_to_print) {
+          row_sample << ", ...";
+        }
+        row_sample << "]";
+        Debug("[Limit Debug] Materialized first row=%s", row_sample.str().c_str());
+      }
+    }
+    child_result.is_join_result = false;
+    child_result.join_tuples.clear();
+    child_result.join_metadata.reset();
+    child_result.schema = nullptr;
+    child_result.result_rows.clear();
+    child_result.result_rows.reserve(materialized.size());
+    for (auto& row_vals : materialized) {
+      child_result.result_rows.push_back(ResultRow::FromValues(std::move(row_vals)));
+    }
+    child_result.rows_affected = child_result.result_rows.size();
+  }
+
+  if(child_result.result_rows.size() == 0) {
+    // empty child result
+    return std::move(child_result);
+  }
+
+  // Apply OFFSET and LIMIT directly on result_rows — avoids materializing Values.
+  auto& rows = child_result.result_rows;
+
+  // Skip OFFSET rows
+  size_t start_idx = std::min(static_cast<size_t>(offset), rows.size());
+  
+  // Take up to LIMIT rows after offset
+  size_t end_idx = rows.size();
+  if (limit != UINT64_MAX) {
+    end_idx = std::min(start_idx + static_cast<size_t>(limit), rows.size());
+  }
+  
+  // Erase rows outside the [start_idx, end_idx) window.
+  // Erase tail first so indices stay valid.
+  if (end_idx < rows.size()) {
+    rows.erase(rows.begin() + end_idx, rows.end());
+  }
+  if (start_idx > 0) {
+    rows.erase(rows.begin(), rows.begin() + start_idx);
+  }
+  child_result.rows_affected = rows.size();
+
+  if (coord_tmp_debug) {
+    Debug("[Limit Debug] Final result after LIMIT: rows=%zu cols=%zu",
+            child_result.result_rows.size(),
+            child_result.column_names.size());
+  }
+
+  return std::move(child_result);
+}
+
+}  // namespace executor
+}  // namespace sharddb

@@ -126,6 +126,46 @@ void BuildJoinOutputColumnsFromSelect(
 
 }  // namespace
 
+std::vector<planner::JoinKeyPair> StatementTranslator::ExtractNWayJoinKeys(
+    const planner::PredicateExpression* predicate,
+    const std::vector<std::string>& table_names,
+    catalog::Catalog* catalog) {
+
+  std::vector<planner::JoinKeyPair> result;
+  if (!predicate || !catalog || table_names.size() < 2) return result;
+
+  for (size_t i = 0; i < table_names.size(); ++i) {
+    for (size_t j = i + 1; j < table_names.size(); ++j) {
+      auto* le = catalog->GetTable(table_names[i]);
+      auto* re = catalog->GetTable(table_names[j]);
+      if (!le || !re) continue;
+
+      std::vector<std::unique_ptr<planner::PredicateExpression>> lp, rp, res;
+      std::vector<planner::JoinKeyPair> keys;
+      DecomposeJoinPredicate(predicate,
+                             le->GetSchema(), re->GetSchema(),
+                             table_names[i], table_names[j],
+                             lp, rp, keys, res);
+
+      for (auto& kp : keys) {
+        // Deduplicate: skip if this (left_column, right_column) pair was
+        // already captured from a different table-pair combination.
+        bool already_have = false;
+        for (const auto& existing : result) {
+          if (existing.left_column == kp.left_column &&
+              existing.right_column == kp.right_column) {
+            already_have = true;
+            break;
+          }
+        }
+        if (!already_have) result.push_back(std::move(kp));
+      }
+    }
+  }
+
+  return result;
+}
+
 std::unique_ptr<planner::AbstractPlan> StatementTranslator::TranslateSelect(const hsql::SelectStatement* stmt) {
   using namespace planner;
   
@@ -211,6 +251,7 @@ std::unique_ptr<planner::AbstractPlan> StatementTranslator::TranslateSelect(cons
       if (left_scan_plan) join_plan->SetLeftChildPlan(std::move(left_scan_plan));
       if (right_scan_plan) join_plan->SetRightChildPlan(std::move(right_scan_plan));
       join_plan->SetOutputColumns(join_output_columns, join_output_unqual_columns);
+      join_plan->SetJoinKeys(ExtractNWayJoinKeys(combined_predicate.get(), joined_tables, catalog_));
 
       auto grouped_plan = WrapWithGroupByIfNeeded(std::move(join_plan), stmt);
       auto ordered_plan = WrapWithOrderByIfNeeded(std::move(grouped_plan), stmt);
@@ -526,6 +567,7 @@ std::unique_ptr<planner::AbstractPlan> StatementTranslator::TranslateSelect(cons
       if (scan_plans[0]) join_plan->SetLeftChildPlan(std::move(scan_plans[0]));
       if (scan_plans[1]) join_plan->SetRightChildPlan(std::move(scan_plans[1]));
       join_plan->SetOutputColumns(join_output_columns, join_output_unqual_columns);
+      join_plan->SetJoinKeys(ExtractNWayJoinKeys(where_predicate.get(), table_names, catalog_));
 
       auto grouped_plan = WrapWithGroupByIfNeeded(std::move(join_plan), stmt);
       auto ordered_plan = WrapWithOrderByIfNeeded(std::move(grouped_plan), stmt);

@@ -39,6 +39,16 @@ class JoinExecutor : public AbstractExecutor {
       planner::JoinType join_type,
       const std::vector<planner::JoinKeyPair>& join_keys,
       planner::JoinAlgorithm hint) const;
+
+    struct MultiwayJoinState {
+    // One entry per table processed so far (parallel to ordered_entries).
+    std::vector<JoinRowData> rows;
+
+    // Accumulated PK column bindings from every row collected so far.
+    // Key: column name (unqualified).  Value: the bound value from the row.
+    // Used by BuildRuntimeBindingsForTable and BuildAugmentedScanPlan.
+    std::unordered_map<std::string, type::Value> bound_values;
+    };
 };
 
 }  // namespace executor
