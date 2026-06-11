@@ -29,7 +29,7 @@
 
 namespace auctionmark {
 
-CloseAuctions::CloseAuctions(uint32_t timeout, AuctionMarkProfile &profile, std::mt19937_64 &gen) : AuctionMarkTransaction(timeout), profile(profile)
+CloseAuctions::CloseAuctions(uint32_t timeout, AuctionMarkProfile &profile, std::mt19937_64 &gen, bool useReflexiveQueries) : AuctionMarkTransaction(timeout, useReflexiveQueries), profile(profile)
 {
   Panic("Pequinstore cannot yet implement CloseAuctions with rounds>1 as this requires read-your-own-write semantics (Next auction round needs to reflect the new status, or else we will re-read the same)");
   std::cerr << std::endl << "CLOSE AUCTION" << std::endl;
@@ -66,10 +66,15 @@ transaction_status_t CloseAuctions::Execute(SyncClient &client) {
   
   std::string getDueItems = fmt::format("SELECT {} FROM {} WHERE i_start_date >= {} AND i_start_date <= {} AND i_status = {} "
                                         "ORDER BY i_id ASC LIMIT {}", ITEM_COLUMNS_STR, TABLE_ITEM, start_time, end_time, ItemStatus::OPEN, CLOSE_AUCTIONS_ITEMS_PER_ROUND);
-
-  std::string getMaxBid = "SELECT imb_ib_id, ib_buyer_id FROM " + std::string(TABLE_ITEM_MAX_BID) + ", " + std::string(TABLE_ITEM_BID) + 
-                                        "WHERE imb_i_id = '{}' AND imb_u_id = '{}' AND ib_id = imb_ib_id AND ib_i_id = imb_i_id AND ib_u_id = imb_u_id "
-                                        "AND ib_ib = ib_ib AND ib_i_id = ib_i_id AND ib_u_id = ib_u_id"; //ADDED REFLEXIVE FOR PELOTON PARSING //TODO: AUTOMATIZE IN SQL INTERPRETER
+  std::string getMaxBid = "";
+  if(useReflexiveQueries) {
+    getMaxBid = "SELECT imb_ib_id, ib_buyer_id FROM " + std::string(TABLE_ITEM_MAX_BID) + ", " + std::string(TABLE_ITEM_BID) + 
+                                          "WHERE imb_i_id = '{}' AND imb_u_id = '{}' AND ib_id = imb_ib_id AND ib_i_id = imb_i_id AND ib_u_id = imb_u_id "
+                                          "AND ib_ib = ib_ib AND ib_i_id = ib_i_id AND ib_u_id = ib_u_id"; //ADDED REFLEXIVE FOR PELOTON PARSING //TODO: AUTOMATIZE IN SQL INTERPRETER
+  } else {
+    getMaxBid = "SELECT imb_ib_id, ib_buyer_id FROM " + std::string(TABLE_ITEM_MAX_BID) + ", " + std::string(TABLE_ITEM_BID) + 
+                                          "WHERE imb_i_id = '{}' AND imb_u_id = '{}' AND ib_id = imb_ib_id AND ib_i_id = imb_i_id AND ib_u_id = imb_u_id";
+  }
   // std::string getMaxBid = fmt::format("SELECT imb_ib_id, ib_buyer_id FROM {}, {} WHERE imb_i_id = '{}' AND imb_u_id = '{}' "
   //                                     "AND ib_id = imb_ib_id AND ib_i_id = imb_i_id AND ib_u_id = imb_u_id", TABLE_ITEM_MAX_BID, TABLE_ITEM_BID);
                                        //TODO: Add redundant inputs?

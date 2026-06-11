@@ -30,8 +30,8 @@
 
 namespace auctionmark {
 
-GetUserInfo::GetUserInfo(uint32_t timeout, AuctionMarkProfile &profile, std::mt19937_64 &gen) : 
-    AuctionMarkTransaction(timeout), profile(profile), gen(gen) {
+GetUserInfo::GetUserInfo(uint32_t timeout, AuctionMarkProfile &profile, std::mt19937_64 &gen, bool useReflexiveQueries) : 
+    AuctionMarkTransaction(timeout, useReflexiveQueries), profile(profile), gen(gen) {
 
     std::cerr << "GET USER INFO" << std::endl;
 
@@ -76,11 +76,18 @@ transaction_status_t GetUserInfo::Execute(SyncClient &client) {
   //TODO: parallelize tx that can be concurrent.
 
   //getUser 
-   statement = fmt::format("SELECT u_id, u_rating, u_created, u_balance, u_sattr0, u_sattr1, u_sattr2, u_sattr3, u_sattr4, r_name "
-                          "FROM {}, {} "
-                          "WHERE u_id = '{}' AND u_r_id = r_id "
-                          "AND r_id = r_id", //ADDED REFLEXIVE ARG FOR PELOTON PARSING. TODO: AUTOMATE THIS IN SQL_INTERPRETER 
-                          TABLE_USERACCT, TABLE_REGION, user_id);
+  if(useReflexiveQueries) {
+    statement = fmt::format("SELECT u_id, u_rating, u_created, u_balance, u_sattr0, u_sattr1, u_sattr2, u_sattr3, u_sattr4, r_name "
+                            "FROM {}, {} "
+                            "WHERE u_id = '{}' AND u_r_id = r_id "
+                            "AND r_id = r_id", //ADDED REFLEXIVE ARG FOR PELOTON PARSING. TODO: AUTOMATE THIS IN SQL_INTERPRETER 
+                            TABLE_USERACCT, TABLE_REGION, user_id);
+  } else {
+    statement = fmt::format("SELECT u_id, u_rating, u_created, u_balance, u_sattr0, u_sattr1, u_sattr2, u_sattr3, u_sattr4, r_name "
+                            "FROM {}, {} "
+                            "WHERE u_id = '{}' AND u_r_id = r_id ",
+                            TABLE_USERACCT, TABLE_REGION, user_id);
+  }
   client.Query(statement, timeout);
 
   if(get_feedback){
@@ -95,12 +102,20 @@ transaction_status_t GetUserInfo::Execute(SyncClient &client) {
   if(get_comments){
     //getItemComments    //ITEM_COL_STR: "i_id, i_u_id, i_name, i_current_price, i_num_bids, i_end_date, i_status";
      //std::cerr << "getItemComments" << std::endl;
-    statement = fmt::format("SELECT {}, ic_id, ic_i_id, ic_u_id, ic_buyer_id, ic_question, ic_created FROM {}, {} "
-                            "WHERE i_u_id = '{}' AND i_status = {} "
-                            "AND i_id = ic_i_id AND i_u_id = ic_u_id AND ic_response = '' " 
-                            "AND ic_i_id = ic_i_id AND ic_u_id = ic_u_id " //ADDED REFLEXIVE ARG FOR PELOTON PARSING. TODO: AUTOMATE THIS IN SQL_INTERPRETER 
-                            "ORDER BY ic_created DESC LIMIT 25", 
-                            ITEM_COLUMNS_STR, TABLE_ITEM, TABLE_ITEM_COMMENT, user_id, ItemStatus::OPEN);
+    if(useReflexiveQueries) {
+      statement = fmt::format("SELECT {}, ic_id, ic_i_id, ic_u_id, ic_buyer_id, ic_question, ic_created FROM {}, {} "
+                              "WHERE i_u_id = '{}' AND i_status = {} "
+                              "AND i_id = ic_i_id AND i_u_id = ic_u_id AND ic_response = '' " 
+                              "AND ic_i_id = ic_i_id AND ic_u_id = ic_u_id " //ADDED REFLEXIVE ARG FOR PELOTON PARSING. TODO: AUTOMATE THIS IN SQL_INTERPRETER 
+                              "ORDER BY ic_created DESC LIMIT 25", 
+                              ITEM_COLUMNS_STR, TABLE_ITEM, TABLE_ITEM_COMMENT, user_id, ItemStatus::OPEN);
+    } else {
+      statement = fmt::format("SELECT {}, ic_id, ic_i_id, ic_u_id, ic_buyer_id, ic_question, ic_created FROM {}, {} "
+                              "WHERE i_u_id = '{}' AND i_status = {} "
+                              "AND i_id = ic_i_id AND i_u_id = ic_u_id AND ic_response = '' " 
+                              "ORDER BY ic_created DESC LIMIT 25", 
+                              ITEM_COLUMNS_STR, TABLE_ITEM, TABLE_ITEM_COMMENT, user_id, ItemStatus::OPEN);
+    }
     client.Query(statement, timeout);
   }
 
@@ -114,22 +129,36 @@ transaction_status_t GetUserInfo::Execute(SyncClient &client) {
   if(get_buyer_items){ 
      //getBuyerItems
     //std::cerr << "getBuyerItems" << std::endl;
-   statement = fmt::format("SELECT {} FROM {}, {} "
-                            "WHERE ui_u_id = '{}' AND ui_i_id = i_id AND ui_i_u_id = i_u_id " 
-                            "AND i_id = i_id AND i_u_id = i_u_id " //ADDED REFLEXIVE ARG FOR PELOTON PARSING. TODO: AUTOMATE THIS IN SQL_INTERPRETER 
-                            "ORDER BY i_end_date DESC LIMIT 25", 
-                             ITEM_COLUMNS_STR, TABLE_USERACCT_ITEM, TABLE_ITEM, user_id); //user_id == bidder
+    if(useReflexiveQueries) {
+      statement = fmt::format("SELECT {} FROM {}, {} "
+                              "WHERE ui_u_id = '{}' AND ui_i_id = i_id AND ui_i_u_id = i_u_id " 
+                              "AND i_id = i_id AND i_u_id = i_u_id " //ADDED REFLEXIVE ARG FOR PELOTON PARSING. TODO: AUTOMATE THIS IN SQL_INTERPRETER 
+                              "ORDER BY i_end_date DESC LIMIT 25", 
+                               ITEM_COLUMNS_STR, TABLE_USERACCT_ITEM, TABLE_ITEM, user_id); //user_id == bidder
+    } else {
+      statement = fmt::format("SELECT {} FROM {}, {} "
+                              "WHERE ui_u_id = '{}' AND ui_i_id = i_id AND ui_i_u_id = i_u_id " 
+                              "ORDER BY i_end_date DESC LIMIT 25", 
+                               ITEM_COLUMNS_STR, TABLE_USERACCT_ITEM, TABLE_ITEM, user_id); //user_id == bidder
+    }
     client.Query(statement, timeout);
   }
 
   if(get_watched_items){
     //getWatchedItems
     // std::cerr << "geWatchedItems" << std::endl;
-    statement = fmt::format("SELECT {}, uw_u_id, uw_created FROM {}, {} "
-                            "WHERE uw_u_id = '{}' AND uw_i_id = i_id AND uw_i_u_id = i_u_id " 
-                            "AND i_id = i_id AND i_u_id = i_u_id " //ADDED REFLEXIVE ARG FOR PELOTON PARSING. TODO: AUTOMATE THIS IN SQL_INTERPRETER 
-                            "ORDER BY i_end_date DESC LIMIT 25", 
-                            ITEM_COLUMNS_STR, TABLE_USERACCT_WATCH, TABLE_ITEM, user_id); //user_id = buyer; i_u_id = seller
+    if(useReflexiveQueries) {
+      statement = fmt::format("SELECT {}, uw_u_id, uw_created FROM {}, {} "
+                              "WHERE uw_u_id = '{}' AND uw_i_id = i_id AND uw_i_u_id = i_u_id " 
+                              "AND i_id = i_id AND i_u_id = i_u_id " //ADDED REFLEXIVE ARG FOR PELOTON PARSING. TODO: AUTOMATE THIS IN SQL_INTERPRETER 
+                              "ORDER BY i_end_date DESC LIMIT 25", 
+                              ITEM_COLUMNS_STR, TABLE_USERACCT_WATCH, TABLE_ITEM, user_id); //user_id = buyer; i_u_id = seller
+    } else {
+      statement = fmt::format("SELECT {}, uw_u_id, uw_created FROM {}, {} "
+                              "WHERE uw_u_id = '{}' AND uw_i_id = i_id AND uw_i_u_id = i_u_id " 
+                              "ORDER BY i_end_date DESC LIMIT 25", 
+                              ITEM_COLUMNS_STR, TABLE_USERACCT_WATCH, TABLE_ITEM, user_id); //user_id = buyer; i_u_id = seller
+    }
     client.Query(statement, timeout); 
   }
   

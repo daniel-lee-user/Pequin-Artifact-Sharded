@@ -48,11 +48,12 @@ AuctionMarkClient::AuctionMarkClient(
     uint64_t client_id, uint64_t num_clients,
     int numRequests, int expDuration, uint64_t delay, int warmupSec,
     int cooldownSec, int tputInterval, uint32_t abortBackoff, bool retryAborted,
-    uint32_t maxBackoff, uint32_t maxAttempts, const uint32_t timeout, const std::string &latencyFilename)
+    uint32_t maxBackoff, uint32_t maxAttempts, const uint32_t timeout, bool useReflexiveQueries, const std::string &latencyFilename)
     : SyncTransactionBenchClient(client, transport, client_id, numRequests,
                                     expDuration, delay, warmupSec, cooldownSec,
                                     tputInterval, abortBackoff, retryAborted, maxBackoff, maxAttempts, timeout,
-                                    latencyFilename), profile(client_id, num_clients, scale_factor) //default scale Factor -- Will be overridden by load_profile
+                                    latencyFilename), profile(client_id, num_clients, scale_factor), //default scale Factor -- Will be overridden by load_profile
+                                    use_reflexive_queries(useReflexiveQueries)
 {
   lastOp = "";
   gen.seed(client_id);
@@ -98,20 +99,20 @@ SyncTransaction *AuctionMarkClient::GetNextTransaction()
     std::cerr << "last close auction time (scaled):" << profile.get_last_close_auctions_time() << std::endl;
     std::cerr << "current time (scaled):" << now << std::endl;
     lastOp = "close_auctions";
-    return new CloseAuctions(GetTimeout(), profile, gen);
+    return new CloseAuctions(GetTimeout(), profile, gen, use_reflexive_queries);
   } 
   
   else if (ttype <= (freq += FREQUENCY_GET_ITEM)) {
     lastOp = "get_item";
-    return new GetItem(GetTimeout(), profile, gen);
+    return new GetItem(GetTimeout(), profile, gen, use_reflexive_queries);
   } 
   else if (ttype <= (freq += FREQUENCY_GET_USER_INFO)) {
     lastOp = "get_user_info";
-    return new GetUserInfo(GetTimeout(), profile, gen);
+    return new GetUserInfo(GetTimeout(), profile, gen, use_reflexive_queries);
   } 
   else if (ttype <= (freq += FREQUENCY_NEW_BID)) {
     lastOp = "new_bid";
-    return new NewBid(GetTimeout(), profile, gen);
+    return new NewBid(GetTimeout(), profile, gen, use_reflexive_queries);
   } 
   else if (ttype <= (freq += FREQUENCY_NEW_COMMENT)) {
     lastOp = "new_comment";
@@ -132,7 +133,7 @@ SyncTransaction *AuctionMarkClient::GetNextTransaction()
   } 
   else if (ttype <= (freq += FREQUENCY_NEW_PURCHASE)) {
     lastOp = "new_purchase";
-    return new NewPurchase(GetTimeout(), profile, gen);
+    return new NewPurchase(GetTimeout(), profile, gen, use_reflexive_queries);
   } 
   else if (ttype <= (freq += FREQUENCY_UPDATE_ITEM)) {
     lastOp = "update_item";

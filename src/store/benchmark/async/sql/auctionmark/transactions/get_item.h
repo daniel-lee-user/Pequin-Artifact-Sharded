@@ -34,7 +34,7 @@ namespace auctionmark {
 
 class GetItem : public AuctionMarkTransaction {
  public:
-  GetItem(uint32_t timeout, AuctionMarkProfile &profile, std::mt19937_64 &gen);
+  GetItem(uint32_t timeout, AuctionMarkProfile &profile, std::mt19937_64 &gen, bool useReflexiveQueries);
   virtual ~GetItem();
   virtual transaction_status_t Execute(SyncClient &client);
 

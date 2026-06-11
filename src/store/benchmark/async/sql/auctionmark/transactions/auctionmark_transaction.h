@@ -37,8 +37,10 @@ namespace auctionmark {
 
 class AuctionMarkTransaction : public SyncTransaction {
  public:
-  AuctionMarkTransaction(uint32_t timeout);
+  AuctionMarkTransaction(uint32_t timeout, bool useReflexiveQueries = true);
   virtual ~AuctionMarkTransaction();
+ protected:
+  bool useReflexiveQueries;
 };
 //////////////
 

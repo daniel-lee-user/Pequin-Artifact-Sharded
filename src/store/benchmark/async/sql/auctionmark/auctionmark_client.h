@@ -61,7 +61,7 @@ class AuctionMarkClient : public SyncTransactionBenchClient
                     int numRequests, int expDuration, uint64_t delay, int warmupSec,
                     int cooldownSec, int tputInterval,
                     uint32_t abortBackoff, bool retryAborted, uint32_t maxBackoff, uint32_t maxAttempts,
-                    uint32_t timeout,
+                    uint32_t timeout, bool useReflexiveQueries,
                     const std::string &latencyFilename = "");
 
   virtual ~AuctionMarkClient();
@@ -78,6 +78,7 @@ class AuctionMarkClient : public SyncTransactionBenchClient
   std::string lastOp;
   std::mt19937_64 gen;
   bool need_close_auctions;
+  bool use_reflexive_queries;
   uint64_t last_close_auctions;
   std::vector<uint64_t> post_auction_items;
   std::vector<uint64_t> post_auction_sellers;

@@ -34,7 +34,7 @@ namespace auctionmark {
 
 class CloseAuctions : public AuctionMarkTransaction {
  public:
-  CloseAuctions(uint32_t timeout, AuctionMarkProfile &profile, std::mt19937_64 &gen);
+  CloseAuctions(uint32_t timeout, AuctionMarkProfile &profile, std::mt19937_64 &gen, bool useReflexiveQueries);
   virtual ~CloseAuctions();
   virtual transaction_status_t Execute(SyncClient &client);
   void UpdateProfile();

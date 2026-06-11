@@ -34,7 +34,7 @@ namespace auctionmark {
 
 class NewPurchase : public AuctionMarkTransaction {
  public:
-  NewPurchase(uint32_t timeout, AuctionMarkProfile &profile, std::mt19937_64 &gen);
+  NewPurchase(uint32_t timeout, AuctionMarkProfile &profile, std::mt19937_64 &gen, bool useReflexiveQueries);
   virtual ~NewPurchase();
   virtual transaction_status_t Execute(SyncClient &client);
 

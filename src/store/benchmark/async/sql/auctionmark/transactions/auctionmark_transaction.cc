@@ -28,7 +28,8 @@
 
 namespace auctionmark {
 
-AuctionMarkTransaction::AuctionMarkTransaction(uint32_t timeout) : SyncTransaction(timeout) {
+AuctionMarkTransaction::AuctionMarkTransaction(uint32_t timeout, bool useReflexiveQueries) : SyncTransaction(timeout),
+    useReflexiveQueries(useReflexiveQueries) {
 }
 
 AuctionMarkTransaction::~AuctionMarkTransaction() {

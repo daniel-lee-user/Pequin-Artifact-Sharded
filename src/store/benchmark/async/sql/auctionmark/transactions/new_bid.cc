@@ -29,7 +29,7 @@
 
 namespace auctionmark {
 
-NewBid::NewBid(uint32_t timeout, AuctionMarkProfile &profile, std::mt19937_64 &gen) : AuctionMarkTransaction(timeout), profile(profile) {
+NewBid::NewBid(uint32_t timeout, AuctionMarkProfile &profile, std::mt19937_64 &gen, bool useReflexiveQueries) : AuctionMarkTransaction(timeout, useReflexiveQueries), profile(profile) {
 
   std::cerr << "NEW BID" << std::endl;
 
@@ -146,12 +146,19 @@ transaction_status_t NewBid::Execute(SyncClient &client) {
     // Get the current max bid record for this item
 
     //getItemMaxBid
+    if(useReflexiveQueries) {
      statement = fmt::format("SELECT imb_ib_id, ib_bid, ib_max_bid, ib_buyer_id FROM {}, {} "
         "WHERE imb_i_id = '{}' AND imb_u_id = '{}' " 
         "AND imb_ib_id = ib_id AND ib_i_id = '{}' AND ib_u_id = '{}' " //because imb_i_id == imb_ib_i_id and imb_u_id == imb_ib_u_id
         //"AND imb_ib_id = ib_id AND imb_ib_i_id = ib_i_id AND imb_ib_u_id = ib_u_id",
         "AND ib_id = ib_id", //ADDED REFLEXIVE ARG FOR PELOTON PARSING. TODO: AUTOMATE THIS IN SQL_INTERPRETER 
         TABLE_ITEM_MAX_BID, TABLE_ITEM_BID, item_id, seller_id, item_id, seller_id); // add redundancy.
+    } else {
+     statement = fmt::format("SELECT imb_ib_id, ib_bid, ib_max_bid, ib_buyer_id FROM {}, {} "
+        "WHERE imb_i_id = '{}' AND imb_u_id = '{}' " 
+        "AND imb_ib_id = ib_id AND ib_i_id = '{}' AND ib_u_id = '{}' ", //because imb_i_id == imb_ib_i_id and imb_u_id == imb_ib_u_id
+        TABLE_ITEM_MAX_BID, TABLE_ITEM_BID, item_id, seller_id, item_id, seller_id); // add redundancy.
+    }
     client.Query(statement, timeout);
     client.Wait(results);
   
