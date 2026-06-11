@@ -386,11 +386,6 @@ std::string generateReadSetSingleHash(const proto::ReadSet &query_read_set);
 std::string generateReadSetSingleHash(const std::map<std::string, TimestampMessage> &read_set);
 std::string generateReadSetMerkleRoot(const std::map<std::string, TimestampMessage> &read_set, uint64_t branch_factor);
 
-inline bool IsSeatsReplicatedTable(const std::string &table_name_lower) {
-return table_name_lower == "country" || table_name_lower == "airport" ||
-    table_name_lower == "airport_distance" || table_name_lower == "airline";
-}
-
 void CompressTxnIds(std::vector<uint64_t>&txn_ts);
 std::vector<uint64_t> DecompressTxnIds();
 
@@ -712,23 +707,27 @@ typedef struct QueryParameters {
     const uint64_t profilingReportEvery;
     const uint64_t profilingSlowQueryThresholdUs;
     const uint64_t leftProbeThreshold;
+    const bool addColQuotes;
 
     QueryParameters(bool sql_mode, uint64_t syncQuorum, uint64_t queryMessages, uint64_t mergeThreshold, uint64_t syncMessages, uint64_t resultQuorum, uint32_t retryLimit, size_t snapshotPrepared_k,
         bool eagerExec_, bool eagerPointExec, bool eagerPlusSnapshot_, bool simulateFailEagerPlusSnapshot, bool forceReadFromSnapshot, bool readPrepared, bool cacheReadSet, bool optimisticTxID, 
         bool compressOptimisticTxIDs, bool mergeActiveAtClient, 
         bool signClientQueries, bool signReplicaToReplicaSync, bool parallel_queries, bool useSemanticCC, bool useActiveReadSet, uint64_t monotonicityGrace, uint64_t non_monotonicityGrace,
-        bool enableProfiling, uint64_t profilingReportEvery, uint64_t profilingSlowQueryThresholdUs, uint64_t leftProbeThreshold) : 
+        bool enableProfiling, uint64_t profilingReportEvery, uint64_t profilingSlowQueryThresholdUs, uint64_t leftProbeThreshold, bool addColQuotes) : 
         sql_mode(sql_mode), syncQuorum(syncQuorum), queryMessages(queryMessages), mergeThreshold(mergeThreshold), syncMessages(syncMessages), resultQuorum(resultQuorum), retryLimit(retryLimit), snapshotPrepared_k(snapshotPrepared_k),
         eagerExec(eagerExec_), eagerPointExec(eagerPointExec), eagerPlusSnapshot((eagerExec_ && eagerPlusSnapshot_)), simulateFailEagerPlusSnapshot(simulateFailEagerPlusSnapshot), forceReadFromSnapshot(forceReadFromSnapshot), 
         readPrepared(readPrepared), cacheReadSet(cacheReadSet), optimisticTxID(optimisticTxID), compressOptimisticTxIDs(compressOptimisticTxIDs), mergeActiveAtClient(mergeActiveAtClient), 
         signClientQueries(signClientQueries), signReplicaToReplicaSync(signReplicaToReplicaSync), parallel_queries(parallel_queries), 
         useSemanticCC((useSemanticCC && sql_mode)), useActiveReadSet(useActiveReadSet), useColVersions(false), monotonicityGrace(monotonicityGrace), non_monotonicityGrace(non_monotonicityGrace),
-        enableProfiling(enableProfiling), profilingReportEvery(profilingReportEvery), profilingSlowQueryThresholdUs(profilingSlowQueryThresholdUs), leftProbeThreshold(leftProbeThreshold) {
+        enableProfiling(enableProfiling), profilingReportEvery(profilingReportEvery), profilingSlowQueryThresholdUs(profilingSlowQueryThresholdUs), leftProbeThreshold(leftProbeThreshold), addColQuotes(addColQuotes) {
             //std::cerr << "eagerPlusSnapshot: " 
         if(sql_mode){
             if(eagerPlusSnapshot) UW_ASSERT(eagerExec); 
             if(useSemanticCC) UW_ASSERT(sql_mode);
             if(useActiveReadSet) UW_ASSERT(useSemanticCC);
+        }
+        if(signClientQueries) {
+            Warning("Sign client queries does not work with sharded db setups. Please set this parameter to false if you are using a sharded db.");
         }
     }
 
@@ -921,6 +920,10 @@ typedef struct Parameters {
             //Note: Cannot support non-local verification (proofs for deps) if write equality is only for prepares. 
             //Since signature is for whole write, verifyDeps will not be able to correctly verify a dependency that was formed by 
             //f+1 Write messages with the same prepare value, but different committed values
+        }
+        if(signClientProposals && use_sharded_db) {
+            Warning("SignClientProposals is not compatible with sharded DB setups -- automatically setting signClientProposals to false");
+            signClientProposals = false;
         }
     }
 } Parameters;

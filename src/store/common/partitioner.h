@@ -47,6 +47,7 @@ enum partitioner_t {
   WAREHOUSE,
   RW_SQL,
   SEATS_SQL,
+  AUCTIONMARK_SQL
 };
 
 static constexpr uint64_t kAllShardsPartition = std::numeric_limits<uint64_t>::max();
@@ -231,6 +232,28 @@ class SeatsSQLPartitioner : public Partitioner {
   inline bool is_replicated_table(const std::string &table_name) {
     return table_name == "country" || table_name == "airport" ||
       table_name == "airport_distance" || table_name == "airline";
+  }
+ private:
+  std::mt19937 &rd;
+};
+
+class AuctionMarkSQLPartitioner : public Partitioner {
+ public:
+  explicit AuctionMarkSQLPartitioner(std::mt19937 &rd) : rd(rd) { }
+  virtual ~AuctionMarkSQLPartitioner() {}
+
+  inline uint64_t operator()(const std::string &key, uint64_t nshards,
+    int group, const std::vector<int> &txnGroups) {Panic("Invoking KV partitioner in SQL-mode.");}
+
+  virtual uint64_t operator()(const std::string &table_name, const std::string &input, uint64_t numShards,
+      int group, const std::vector<int> &txnGroups, bool is_key = false);
+
+  virtual uint64_t operator()(const std::string &table_name, const google::protobuf::RepeatedPtrField<std::string> &col_values, uint64_t numShards, int group, const std::vector<int> &txnGroups);
+
+  inline bool is_replicated_table(const std::string &table_name) {
+    return table_name == "region" || table_name == "useracct_watch" ||
+      table_name == "category" || table_name == "global_attribute_group"
+      || table_name == "global_attribute_value";
   }
  private:
   std::mt19937 &rd;

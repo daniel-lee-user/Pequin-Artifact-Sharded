@@ -170,7 +170,7 @@ bool Server::BuildDeferredIndexedProbePayload(
         UW_ASSERT(merged_snapshot_mgr && merged_query_read_set_mgr);
         //TODO: Replace with general function that checks if table is replicated ... from partitioner!!!
         // need to import partitioner into function
-        if(IsSeatsReplicatedTable(deferred_table_name)) {
+        if(part->is_replicated_table(deferred_table_name)) {
             *payload_out = table_store->ExecReadQuery(probe_sql.str(), query_ts, *merged_query_read_set_mgr);
         } else {
             *payload_out = table_store->EagerExecAndSnapshot(probe_sql.str(), query_ts, *merged_snapshot_mgr, *merged_query_read_set_mgr);
@@ -632,7 +632,7 @@ void Server::HandleQuery(const TransportAddress &remote, proto::QueryRequest &ms
     //6) Update retry version and reset MetaData if new; skip if old/existing retry version.
     if(query->retry_version() > query_md->retry_version){     
         Debug("Retrying Query [%lu:%lu] %s. Retry version: %d. Last version: %d. New req_id: %d", query->query_seq_num(), query->client_id(), query_md->query_cmd.c_str(), query->retry_version(), query_md->retry_version, msg.req_id());
-        if(query->retry_version()>1) Warning("Investigate what is causing retry");
+        if(query->retry_version()>1) Warning("Investigate what is causing retry for query [%lu:%lu:%d] %s", query->query_seq_num(), query->client_id(), query->retry_version(), query_md->query_cmd.c_str());
         query_md->ClearMetaData(queryId); //start new sync round
         query_md->req_id = msg.req_id();
          //Delete current missingTxns.   -- NOTE: Currently NOT necessary for correctness, because UpdateWaitingQueries checks whether retry version is still current. But good for garbage collection.

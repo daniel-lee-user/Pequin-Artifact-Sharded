@@ -89,8 +89,8 @@ void test_snapshot_tx_id(){
                                   false,      // FLAGS_pequin_enable_query_profiling
                                   1000UL,     // FLAGS_pequin_query_profiling_report_every
                                   5000UL,     // FLAGS_pequin_query_profiling_slow_threshold_us
-                                  0UL         // FLAGS_pequin_left_join_threshold
-                                  );
+                                  0UL,         // FLAGS_pequin_left_join_threshold
+                                  false);
 
     proto::LocalSnapshot local_ss;
     bool useOptimistixTxId = false;
@@ -162,8 +162,8 @@ void test_snapshot_optimistic_tx_id(bool compress){
                                   false,      // FLAGS_pequin_enable_query_profiling
                                   1000UL,     // FLAGS_pequin_query_profiling_report_every
                                   5000UL,     // FLAGS_pequin_query_profiling_slow_threshold_us
-                                  0UL         // FLAGS_pequin_left_join_threshold
-                                  );
+                                  0UL,         // FLAGS_pequin_left_join_threshold
+                                  false);
     
     proto::LocalSnapshot local_ss;
     bool useOptimistixTxId = true;

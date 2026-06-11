@@ -878,7 +878,19 @@ void SQLTransformer::TransformInsert(size_t pos, std::string_view &write_stateme
         const std::string_view &val = value_list[p_idx];
         //read_statement += column_list[p_idx] + " = " + val + ", ";
         cond_statement += col_name + " = ";
-        cond_statement += val;
+        if(query_params->addColQuotes) {
+            std::string val_str = std::string(val);
+            if(!val_str.empty() && val_str[0] == '0') {
+            // add quotes around val for parsing;
+                cond_statement += "'";
+                cond_statement += val;
+                cond_statement += "'";
+            } else {
+                cond_statement += val;
+            }
+        } else {
+            cond_statement += val;
+        }
         cond_statement += " AND ";
         
     }
@@ -1339,6 +1351,7 @@ void SQLTransformer::TransformDelete(size_t pos, std::string_view &write_stateme
     //Could use this --> but then result might be out of order --> would need to look up pcols by name
 
     read_statement = fmt::format("SELECT {0} FROM {1} WHERE {2};", std::move(col_statement), table_name, std::move(where_cond));
+    Debug("Read statement for transform delete is %s", read_statement.c_str());
     
      //////// Create Write continuation:  
     write_continuation = [this, wcb, table_name, col_registry_ptr = &col_registry](int status, query_result::QueryResult* result){

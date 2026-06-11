@@ -27,6 +27,7 @@ namespace sharddb {
 namespace catalog { class Catalog; }
 namespace pipeline { class ExecutionPipeline; }
 namespace executor { class ExecutionResult; }
+namespace type { enum class TypeId; }
 }
 
 namespace pequinstore {

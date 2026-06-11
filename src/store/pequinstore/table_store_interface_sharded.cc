@@ -704,6 +704,11 @@ std::string ShardedTableStore::ExecReadQuery(const std::string &query_statement,
     
     // Transform result to protobuf format
     Debug("read query exec result size: %lu", exec_result.result_rows.size());
+    if((exec_result.result_rows.size() == 0 && !exec_result.IsJoinResult()) || 
+      (exec_result.IsJoinResult() && exec_result.join_tuples.size() == 0)) {
+      //clear read set for empty result to avoid stale read set issue at client side
+      readSetMgr.read_set->Clear();
+    }
     std::string result = TransformResult(exec_result);
     
     Debug("ExecReadQuery completed successfully");
@@ -978,7 +983,12 @@ std::string ShardedTableStore::TransformResult(
       size_t cols_to_emit = std::min(num_projected_cols, row_vals.size());
       for (size_t i = 0; i < cols_to_emit; ++i) {
         FieldProto* field = row->add_fields();
-        field->set_data(row_vals[i].ToString());
+        if(row_vals[i].GetTypeId() == sharddb::type::TypeId::INVALID) {
+          Warning("type for exec result column %s is invalid in join result!", exec_result.column_names[i].c_str());
+          field->set_data("");
+        } else {
+          field->set_data(row_vals[i].ToString());
+        }
       }
     }
     return proto.SerializeAsString();
@@ -988,7 +998,13 @@ std::string ShardedTableStore::TransformResult(
   for (const auto& result_row : exec_result.result_rows) {
     RowProto* row = proto.add_rows();
     for (size_t i = 0; i < num_projected_cols; ++i) {
-      std::string value_str = exec_result.GetProjectedValue(result_row, i, proj_map).ToString();
+      std::string value_str = "";
+      if(exec_result.GetProjectedValue(result_row, i, proj_map).GetTypeId()
+          != sharddb::type::TypeId::INVALID) {
+        value_str = exec_result.GetProjectedValue(result_row, i, proj_map).ToString();
+      } else {
+        Warning("type for exec result column %s is invalid", exec_result.column_names[i].c_str());
+      }
       FieldProto* field = row->add_fields();
       field->set_data(std::move(value_str));
     }
@@ -1049,8 +1065,13 @@ static std::string SerializeResultRow(const sharddb::executor::ResultRow& result
   if (!is_deleted) {
     RowProto* row = proto.add_rows();
     for (size_t i = 0; i < num_cols; ++i) {
-      std::string val = exec_result.GetProjectedValue(result_row, i, proj_map).ToString();
-      UW_ASSERT(!val.empty());
+      std::string val = "";
+      if(exec_result.GetProjectedValue(result_row, i, proj_map).GetTypeId() == sharddb::type::TypeId::INVALID) {
+        Warning("type for exec result column %s is invalid in deleted row!", exec_result.column_names[i].c_str());
+      } else {
+        val = exec_result.GetProjectedValue(result_row, i, proj_map).ToString();
+      }
+      // UW_ASSERT(!val.empty()); // could have empty value...
       FieldProto* field = row->add_fields();
       field->set_data(std::move(val));
     }
@@ -1308,12 +1329,17 @@ std::string ShardedTableStore::EagerExecAndSnapshot(const std::string &query_sta
     }
 
     // Transform result to protobuf format
+    if((exec_result.result_rows.size() == 0 && !exec_result.IsJoinResult()) || 
+      (exec_result.IsJoinResult() && exec_result.join_tuples.size() == 0)) {
+      //clear read set for empty result to avoid stale read set issue at client side
+      readSetMgr.read_set->Clear();
+    }
     result = TransformResult(exec_result);
 
     Debug("EagerExecAndSnapshot completed successfully");
 
   } catch (const std::exception& e) {
-    Panic("EagerExecAndSnapshot failure: %s", e.what());
+    Panic("EagerExecAndSnapshot failure: %s for query %s", e.what(), query_statement.c_str());
   }
 
   Debug("End readLat and snapshotLat on core: %d", core);
@@ -1356,6 +1382,11 @@ std::string ShardedTableStore::ExecReadQueryOnMaterializedSnapshot(const std::st
     }
 
     // Transform result to protobuf format
+    if((exec_result.result_rows.size() == 0 && !exec_result.IsJoinResult()) || 
+      (exec_result.IsJoinResult() && exec_result.join_tuples.size() == 0)) {
+      //clear read set for empty result to avoid stale read set issue at client side
+      readSetMgr.read_set->Clear();
+    }
     result = TransformResult(exec_result);
 
     Debug("ExecReadQueryOnMaterializedSnapshot completed successfully");
