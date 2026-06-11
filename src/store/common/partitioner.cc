@@ -724,27 +724,27 @@ uint64_t AuctionMarkSQLPartitioner::operator()(const std::string &table_name,
     } else if (table_name_lower == "item" ||
                table_name_lower == "item_bid" ||
                table_name_lower == "item_max_bid" ||
-               table_name_lower == "item_comment" ||
-               table_name_lower == "item_attribute" ||
-               table_name_lower == "item_image" ||
                table_name_lower == "item_purchase") {
       // Sharded by seller's u_id (i_u_id / ib_u_id / imb_u_id / ic_u_id / etc.),
       // which is the second component of the composite key.
       if (TryExtractNthDelimitedToken(input, 1, token) && TryParseUint64(token, shard_id)) {
         has_route = true;
       }
-    } else if (table_name_lower == "useracct_item") {
-      // Sharded by ui_u_id (bidder), the leading PK column.
-      if (TryExtractNthDelimitedToken(input, 0, token) && TryParseUint64(token, shard_id)) {
+    } else if(table_name_lower == "item_comment" ||
+              table_name_lower == "item_attribute" || 
+              table_name_lower == "item_image" ||
+              table_name_lower == "useracct_item") {
+      if (TryExtractNthDelimitedToken(input, 2, token) && TryParseUint64(token, shard_id)) {
         has_route = true;
       }
     }
   } else {
     const std::string query_lower = ToLowerAscii(input);
     Debug("query lower is %s", query_lower.c_str());
-    if (table_name_lower == "useracct" ||
-        table_name_lower == "useracct_feedback") {
+    if (table_name_lower == "useracct") {
       has_route = TryExtractEqColumnValue(query_lower, "u_id", shard_id);
+    } else if (table_name_lower == "useracct_feedback") {
+      has_route = TryExtractEqColumnValue(query_lower, "uf_u_id", shard_id);
     } else if (table_name_lower == "item") {
       has_route = TryExtractEqColumnValue(query_lower, "i_u_id", shard_id);
     } else if (table_name_lower == "item_bid") {
@@ -758,9 +758,9 @@ uint64_t AuctionMarkSQLPartitioner::operator()(const std::string &table_name,
     } else if (table_name_lower == "item_image") {
       has_route = TryExtractEqColumnValue(query_lower, "ii_u_id", shard_id);
     } else if (table_name_lower == "item_purchase") {
-      has_route = TryExtractEqColumnValue(query_lower, "ip_u_id", shard_id);
+      has_route = TryExtractEqColumnValue(query_lower, "ip_ib_u_id", shard_id);
     } else if (table_name_lower == "useracct_item") {
-      has_route = TryExtractEqColumnValue(query_lower, "ui_u_id", shard_id);
+      has_route = TryExtractEqColumnValue(query_lower, "ui_i_u_id", shard_id);
     }
   }
 
@@ -796,20 +796,20 @@ uint64_t AuctionMarkSQLPartitioner::operator()(const std::string &table_name,
       has_route = TryParseUint64(col_values.Get(0), shard_id);
     }
   } else if (table_name_lower == "item" ||
-             table_name_lower == "item_bid" ||
-             table_name_lower == "item_max_bid" ||
-             table_name_lower == "item_comment" ||
-             table_name_lower == "item_attribute" ||
-             table_name_lower == "item_image" ||
-             table_name_lower == "item_purchase") {
+            table_name_lower == "item_bid" ||
+            table_name_lower == "item_max_bid" ||
+            table_name_lower == "item_purchase") {
     // Column 1 = seller's u_id
     if (col_values.size() >= 2) {
       has_route = TryParseUint64(col_values.Get(1), shard_id);
     }
-  } else if (table_name_lower == "useracct_item") {
-    // Column 0 = ui_u_id (bidder)
-    if (col_values.size() >= 1) {
-      has_route = TryParseUint64(col_values.Get(0), shard_id);
+  } else if (table_name_lower == "item_comment" ||
+            table_name_lower == "item_attribute" || 
+            table_name_lower == "item_image" ||
+            table_name_lower == "useracct_item") {
+    // Column 2 = ic_u_id / ia_u_id / ii_u_id / ui_i_u_id
+    if (col_values.size() >= 3) {
+      has_route = TryParseUint64(col_values.Get(2), shard_id);
     }
   }
 
