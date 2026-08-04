@@ -703,7 +703,7 @@ proto::ConcurrencyControl::Result Server::DoMVTSOOCCCheck(
           }
           
           //std::cerr << "key: " << read.key() << std::endl;
-          Debug("[%lu:%lu][%s] ABORT wr conflict committed write for key %s [plain:%s]:"
+          Debug("[CC-DECISION][%lu:%lu][%s] ABORT wr conflict committed write for key %s [plain:%s]:"
               " this txn's read ts %lu.%lu < committed ts %lu.%lu < this txn's ts %lu.%lu.",
               txn.client_id(),
               txn.client_seq_num(),
@@ -749,7 +749,7 @@ proto::ConcurrencyControl::Result Server::DoMVTSOOCCCheck(
                 if(exempt) continue;
             } 
 
-            Debug("[%lu:%lu][%s] ABSTAIN wr conflict prepared write for key %s [plain:%s]:"
+            Debug("[CC-DECISION][%lu:%lu][%s] ABSTAIN wr conflict prepared write for key %s [plain:%s]:"
               " this txn's read ts %lu.%lu < prepared ts %lu.%lu < this txn's ts %lu.%lu.",
                 txn.client_id(),
                 txn.client_seq_num(),
@@ -813,7 +813,7 @@ proto::ConcurrencyControl::Result Server::DoMVTSOOCCCheck(
               if (params.validateProofs) {
                 conflict = std::get<2>(*ritr);
               }
-              Debug("[%lu:%lu][%s] ABORT rw conflict committed read for key %s [plain:%s]: committed"
+              Debug("[CC-DECISION][%lu:%lu][%s] ABORT rw conflict committed read for key %s [plain:%s]: committed"
                   " read ts %lu.%lu < this txn's ts %lu.%lu < committed ts %lu.%lu.",
                   txn.client_id(),
                   txn.client_seq_num(),
@@ -902,7 +902,7 @@ proto::ConcurrencyControl::Result Server::DoMVTSOOCCCheck(
                 continue; 
             } 
 
-            Debug("[%lu:%lu][%s] ABSTAIN rw conflict prepared read for key %s [plain:%s]: prepared"
+            Debug("[CC-DECISION][%lu:%lu][%s] ABSTAIN rw conflict prepared read for key %s [plain:%s]: prepared"
                 " read ts %lu.%lu < this txn's ts %lu.%lu < committed ts %lu.%lu.",
                 txn.client_id(),
                 txn.client_seq_num(),
@@ -964,7 +964,7 @@ proto::ConcurrencyControl::Result Server::DoMVTSOOCCCheck(
             }
             if (rtsLB != rts_set.second.end()) {
               if (*rtsLB > ts) { //TODO: Can refine. Technically only need to abort if this Reader read something smaller than TS.
-                Debug("[%lu:%lu][%s] ABSTAIN larger rts acquired for key %s: rts %lu.%lu > this txn's ts %lu.%lu.",
+                Debug("[CC-DECISION][%lu:%lu][%s] ABSTAIN larger rts acquired for key %s: rts %lu.%lu > this txn's ts %lu.%lu.",
                     txn.client_id(), txn.client_seq_num(), BytesToHex(txnDigest, 16).c_str(), BytesToHex(write.key(), 16).c_str(),
                     rtsLB->getTimestamp(), rtsLB->getID(), ts.getTimestamp(), ts.getID());
                 stats.Increment("cc_abstains", 1);

@@ -382,6 +382,10 @@ std::string TransactionDigest(const proto::Transaction &txn, bool hashDigest);
 std::string QueryDigest(const proto::Query &query, bool queryHashDigest);
 std::string QueryRetryId(const std::string &queryId, const uint64_t &retry_version, bool queryHashDigest);
 
+//Debug helpers: format a transaction's read set and the list of queries associated with it (as query_seq_num:client_id:retry_version) for Warning-style logging.
+std::string FormatTxnReadSetForWarning(const google::protobuf::RepeatedPtrField<ReadMessage> &read_set, size_t max_entries = 64);
+std::string FormatTxnQueryIdsForWarning(const proto::Transaction &txn, bool queryHashDigest);
+
 std::string generateReadSetSingleHash(const proto::ReadSet &query_read_set); 
 std::string generateReadSetSingleHash(const std::map<std::string, TimestampMessage> &read_set);
 std::string generateReadSetMerkleRoot(const std::map<std::string, TimestampMessage> &read_set, uint64_t branch_factor);

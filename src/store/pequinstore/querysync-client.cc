@@ -915,6 +915,11 @@ void ShardClient::HandleQueryResult(proto::QueryResultReply &queryResult){
     bool TEST_SYNC_PATH = params.query_params.simulateFailEagerPlusSnapshot && params.query_params.eagerPlusSnapshot && pendingQuery->eager_mode;
     if(TEST_SYNC_PATH) Debug("Forcing Sync path even though Eager might have matched.");
    
+    Debug("[SYNC-STALL] client RESULT Query[%lu:%lu:%lu] group=%i req=%lu replica=%lu: matching_res=%d resultQuorum=%d resultsVerified=%lu num_designated_replies=%d eager_mode=%d snapshot_mode=%d",
+            pendingQuery->query_seq_num, client_id, pendingQuery->retry_version, group,
+            queryResult.req_id(), replica_result->replica_id(), matching_res,
+            params.query_params.resultQuorum, pendingQuery->resultsVerified.size(),
+            pendingQuery->num_designated_replies, pendingQuery->eager_mode, pendingQuery->snapshot_mode);
     Debug("[group %i] Req %lu. Matching_res %d. resultQuorum: %d \n", group, queryResult.req_id(), matching_res, params.query_params.resultQuorum);
         // Only need results from "result" shard (assuming simple migration scheme)
     if(!TEST_SYNC_PATH && matching_res == params.query_params.resultQuorum){
@@ -960,6 +965,18 @@ void ShardClient::HandleQueryResult(proto::QueryResultReply &queryResult){
     
     UW_ASSERT(maxWait > 0);
 
+    // Both the success check (matching_res == resultQuorum) and the fail check
+    // (resultsVerified.size() == maxWait) use exact equality: if either counter
+    // steps past its target without landing on it, this query never resolves.
+    Debug("[SYNC-STALL] client DECIDE Query[%lu:%lu:%lu] group=%i req=%lu: resultsVerified=%lu maxWait=%d expectedResults=%lu no_bonus=%d do_sync_upon_failure=%d matching_res=%d resultQuorum=%d -> %s",
+            pendingQuery->query_seq_num, client_id, pendingQuery->retry_version, group,
+            queryResult.req_id(), pendingQuery->resultsVerified.size(), maxWait, expectedResults,
+            no_bonus, do_sync_upon_failure, matching_res, params.query_params.resultQuorum,
+            pendingQuery->resultsVerified.size() == (size_t)maxWait ? "FAIL/retry (hit maxWait)"
+              : (pendingQuery->resultsVerified.size() > (size_t)maxWait
+                  ? "OVERSHOT maxWait -- WILL NEVER RESOLVE (hang)"
+                  : "still waiting for more replies"));
+
     //Note that expectedResults <= num_designated_replies, since params.resultQuorum <= params.syncMessages, and +f optimisticID is applied to both.
 
     //Waited for max number of result replies that can be expected. //TODO: Can be "smarter" about this. E.g. if waiting for at most f+1 replies, as soon as first non-matching arrives return...
@@ -967,7 +984,7 @@ void ShardClient::HandleQueryResult(proto::QueryResultReply &queryResult){
     if(!do_sync_upon_failure){
         if(pendingQuery->resultsVerified.size() == maxWait){
             //Panic("Testing");
-            Notice("[group %i] Received sufficient inconsistent replies to determine Failure for QueryResult %lu", group, queryResult.req_id());
+            Debug("[group %i] Query FAIL (-> tx abort/retry) for Query[%lu:%lu:%lu] req %lu. reason: received sufficient inconsistent result replies, no matching quorum", group, pendingQuery->query_seq_num, client_id, pendingQuery->retry_version, queryResult.req_id());
             //pendingQuery->rcb(REPLY_FAIL, group, read_set, *replica_result->mutable_query_result_hash(), *replica_result->mutable_query_result(), false);
             pendingQuery->rcb(REPLY_FAIL, group, replica_result->release_query_read_set(), *replica_result->mutable_query_result_hash(), *replica_result->mutable_query_result(), false);
                 //Remove/Delete pendingQuery happens in upcall
@@ -1070,6 +1087,8 @@ void ShardClient::HandleFailQuery(proto::FailQuery &queryFail){
 
     if(pendingQuery->numFails == config->f + 1 || pendingQuery->resultsVerified.size() == maxWait){
         //FIXME: Use a different callback to differentiate Fail due to optimistic ID, and fail due to abort/missed tx?
+        Debug("[group %i] Query FAIL (-> tx abort/retry) for Query[%lu:%lu:%lu] req %lu. reason: %s", group, pendingQuery->query_seq_num, client_id, pendingQuery->retry_version, queryFail.req_id(),
+            pendingQuery->numFails == config->f + 1 ? "f+1 replicas reported query failure (missed commit / aborted prepare / optimistic-id mismatch)" : "insufficient valid replies to conclude success");
         //std::map<std::string, TimestampMessage> dummy_read_set;
         proto::ReadSet *dummy_read_set = nullptr;
         std::string dummy("");
@@ -1690,6 +1709,25 @@ void ShardClient::HandleShardedQueryRequest(proto::ShardedQueryRequest &msg){
     pending.target_group_by_key[key] = msg.target_group();
     uint64_t matching = ++pending.matching_count[key];
 
+    // [RELAY-FWD] Every incoming sub-query relay request. To forward to the target shard the
+    // client needs f+1 replicas sending the SAME request (same key = same serialized
+    // query_request, i.e. same deferred SQL). If coordinator replicas diverge on the deferred
+    // SQL, or some reuse a cached payload and never re-dispatch, no single key reaches f+1 and
+    // this request sits pending forever WITHOUT hitting the n-f Panic below -> silent relay
+    // deadlock, which strands the waiting coordinator replicas and the closed-loop client.
+    // Gated to sync-path re-dispatches (bit 15 of req_id set by sync_phase) to keep volume
+    // tiny -- that's the path the stall is on. distinct_keys>1 here = coordinator replicas
+    // diverged on the deferred SQL; matching stuck below f+1 with verified below n-f = the
+    // silent relay deadlock.
+    if(msg.req_id() & 0x8000){
+      Debug("[RELAY-FWD] client group %i RX ShardedQueryRequest req-id=%lu from replica=%lu target_group=%lu relay_frag=%lu retry_ver=%lu: matching(this key)=%lu/%d  distinct_keys=%lu  verified_replicas=%lu/%d  sql=%s",
+              group, msg.req_id(), msg.replica_id(), msg.target_group(),
+              msg.query_request().query().has_relay_fragment_id() ? msg.query_request().query().relay_fragment_id() : 0UL,
+              msg.query_request().query().retry_version(),
+              matching, config->f + 1, pending.matching_count.size(),
+              pending.verified_replicas.size(), config->n - config->f,
+              msg.query_request().query().query_cmd().c_str());
+    }
     Debug("[group %i] ShardedQueryRequest req-id [%lu] matching count now %lu", group, msg.req_id(), matching);
 
     if (matching == static_cast<uint64_t>(config->f + 1)) {
@@ -1713,6 +1751,11 @@ void ShardClient::HandleShardedQueryRequest(proto::ShardedQueryRequest &msg){
 
         pending.forwarded = true;
         forwardedShardedQueryRequestReqIds.insert(msg.req_id());
+        if(msg.req_id() & 0x8000){
+          Debug("[RELAY-FWD] client group %i FORWARDED ShardedQueryRequest req-id=%lu to target_group=%lu (reached f+1=%d matching). relay_frag=%lu",
+                  group, msg.req_id(), target_group, config->f + 1,
+                  query_req.query().has_relay_fragment_id() ? query_req.query().relay_fragment_id() : 0UL);
+        }
         Debug("[group %i] Forwarded ShardedQueryRequest req-id [%lu] to target group %lu after reaching exactly f+1 matching responses",
                 group,
                 msg.req_id(),

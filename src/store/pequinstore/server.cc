@@ -1345,25 +1345,47 @@ void Server::Inform_P1_GC_Leader(proto::Phase1Reply &reply, proto::Transaction &
                                                                            // Optimize this in future iterations.
 void Server::HandlePhase1(const TransportAddress &remote, proto::Phase1 &msg) {
   // dummyTx = msg.txn(); //PURELY TESTING PURPOSES!!: NOTE WARNING
-  // count++;
-  // if(count % kShardedProfilingFrequency == 0) {
-  //   std::cerr << "----------------------------------------------" << std::endl;
-  //   std::cerr << "local fragment mean is " << local_fragments_tracker.mean() << std::endl;
-  //   std::cerr << "send fragment request mean is " << send_fragments_tracker.mean() << std::endl;
-  //   std::cerr << "send to shard mean is " << send_to_shard_tracker.mean() << std::endl;
-  //   std::cerr << "merge readset mean is " << merge_readset_tracker.mean() << std::endl;
-  //   std::cerr << "merge and execute mean is " << merge_and_execute_tracker.mean() << std::endl;
-  //   std::cerr << "plan for sharded queries mean is " << plan_tracker.mean() << std::endl;
-  //   std::cerr << "deferred queries mean is " << deferred_query_tracker.mean() << std::endl;
-  //   std::cerr << "local query handle mean is " << local_query_tracker.mean() << std::endl;
-  //   std::cerr << "empty join tracker mean is " << empty_join_tracker.mean() << std::endl;
-  //   std::cerr << "execute deferred query mean is " << deferred_query_executor_tracker.mean() << std::endl;
-  //   std::cerr << "wait for fragment mean is " << wait_for_sharded_tracker.mean() << std::endl;
-  //   std::cerr << "premerge time is " << premerge_tracker.mean() << std::endl;
-  //   std::cerr << "fragment query process time is " << process_fragment_query_tracker.mean() << std::endl;
-  //   // std::cerr << "create temp mean is " << create_temp_tracker.mean() << std::endl;
-
-  // }
+  // [PERF-PROFILE] Periodically dump the query-path phase trackers so we can see where
+  // server-side query time goes: computing (plan/exec/merge) vs BLOCKED waiting on remote
+  // shards (wait_for_sharded). mpstat showed ~35% idle with 0 iowait on every core, i.e.
+  // threads are sleeping on cross-request dependencies, not on disk/network syscalls -- this
+  // report tells us which dependency. Counts also give the cross-shard vs local query mix:
+  // wait_for_sharded_tracker.count = queries that paid a cross-shard round trip,
+  // local_query_tracker.count = queries answered locally.
+  // Racy under multithreading (mean_tracker is not atomic), but fine for aggregate profiling.
+  // set to true to run profiling
+  if(false && ++count % kShardedProfilingFrequency == 0) {
+    auto pct = [](const mean_tracker &t) -> double { return t.count ? (double)t.sum/1000.0 : 0.0; };
+    const double wait_ms = pct(wait_for_sharded_tracker);
+    const double compute_ms = pct(plan_tracker) + pct(local_query_tracker)
+                            + pct(deferred_query_tracker) + pct(deferred_query_executor_tracker)
+                            + pct(merge_and_execute_tracker) + pct(merge_readset_tracker);
+    Notice("[PERF-PROFILE] ===== query phase breakdown (group %d, %lu P1s) =====", groupIdx, count);
+    auto line = [&](const char *name, const mean_tracker &t) {
+      Notice("[PERF-PROFILE]   %-26s count=%-8lu mean=%8.1f us   total=%9.1f ms",
+             name, t.count, t.mean(), pct(t));
+    };
+    line("plan (route/decompose)", plan_tracker);
+    line("local_query (exec)", local_query_tracker);
+    line("deferred_query (dispatch)", deferred_query_tracker);
+    line("deferred_query_executor", deferred_query_executor_tracker);
+    line("merge_and_execute", merge_and_execute_tracker);
+    line("merge_readset", merge_readset_tracker);
+    line("send_to_shard", send_to_shard_tracker);
+    line("process_fragment_query", process_fragment_query_tracker);
+    line("WAIT_FOR_SHARDED (blocked)", wait_for_sharded_tracker);
+    // Denominator is plan_tracker.count = every query this server coordinates (planned/
+    // decomposed). wait_for_sharded_tracker.count = those that blocked on a remote shard.
+    // (Do NOT use local_query_tracker here: it sits behind a Panic and is always 0.)
+    const uint64_t total_coord = plan_tracker.count;
+    const uint64_t cross_shard = wait_for_sharded_tracker.count;
+    const uint64_t local_coord = total_coord > cross_shard ? total_coord - cross_shard : 0;
+    Notice("[PERF-PROFILE]   coordinated queries=%lu  cross-shard=%lu  local=%lu  cross-shard fraction=%.1f%%",
+           total_coord, cross_shard, local_coord,
+           total_coord ? 100.0 * cross_shard / total_coord : 0.0);
+    Notice("[PERF-PROFILE]   TOTAL blocked-on-remote=%.1f ms  vs  TOTAL compute=%.1f ms  (blocked/compute=%.2fx)",
+           wait_ms, compute_ms, compute_ms > 0 ? wait_ms / compute_ms : 0.0);
+  }
    proto::Transaction *txn;
   if(params.signClientProposals){
     txn = new proto::Transaction();

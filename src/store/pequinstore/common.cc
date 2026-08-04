@@ -2033,8 +2033,48 @@ std::string QueryRetryId(const std::string &queryId, const uint64_t &retry_versi
   }
 }
 
+std::string FormatTxnReadSetForWarning(const google::protobuf::RepeatedPtrField<ReadMessage> &read_set, size_t max_entries){
+  std::string out;
+  out += "reads=" + std::to_string(read_set.size()) + " [";
+  int i = 0;
+  for(const auto &read : read_set){
+    if(static_cast<size_t>(i) >= max_entries){
+      out += " ...(+" + std::to_string(read_set.size() - i) + " more)";
+      break;
+    }
+    if(i > 0) out += ", ";
+    out += read.key() + "@[" + std::to_string(read.readtime().timestamp()) + ":" + std::to_string(read.readtime().id()) + "]";
+    ++i;
+  }
+  out += "]";
+  return out;
+}
+
+std::string FormatTxnQueryIdsForWarning(const proto::Transaction &txn, bool queryHashDigest){
+  //Format each associated query as query_seq_num:client_id:retry_version.
+  //When not using a hashed query id, the query id encodes client_id (bytes[0:8]) and query_seq_num (bytes[8:16]);
+  //otherwise the seq/client cannot be recovered and we fall back to the hex query id.
+  std::string out;
+  out += "queries=" + std::to_string(txn.query_set().size()) + " [";
+  int i = 0;
+  for(const auto &q : txn.query_set()){
+    if(i > 0) out += ", ";
+    const std::string &query_id = q.query_id();
+    if(!queryHashDigest && query_id.size() >= 16){
+      uint64_t client_id = *reinterpret_cast<const uint64_t *>(query_id.data());
+      uint64_t query_seq_num = *reinterpret_cast<const uint64_t *>(query_id.data() + 8);
+      out += std::to_string(query_seq_num) + ":" + std::to_string(client_id) + ":" + std::to_string(q.retry_version());
+    } else {
+      out += "qid=" + BytesToHex(query_id, 16) + ":" + std::to_string(q.retry_version());
+    }
+    ++i;
+  }
+  out += "]";
+  return out;
+}
+
 // TODO:  Could change input directly to google::protobuf::RepeatedPtrField<ReadMessage>
-std::string generateReadSetSingleHash(const proto::ReadSet &query_read_set) { 
+std::string generateReadSetSingleHash(const proto::ReadSet &query_read_set) {
   blake3_hasher hasher;
   blake3_hasher_init(&hasher);
   std::string hash_chain(BLAKE3_OUT_LEN, 0);

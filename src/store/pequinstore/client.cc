@@ -620,6 +620,9 @@ void Client::QueryInternal(const std::string &query, const query_callback &qcb,
     } else {
       for (const auto &table_name : query_tables) {
         Debug("Query table is %s", table_name.c_str());
+        // Replicated tables are present on every shard; they must not drive
+        // routing or contribute a separate target group.
+        if (part->is_replicated_table(table_name)) continue;
         uint64_t partition = (*part)(table_name, query, nshards, -1, txnGroups, false);
         Debug("partition is %lu", partition);
         if (partition == kAllShardsPartition) {
@@ -633,10 +636,19 @@ void Client::QueryInternal(const std::string &query, const query_callback &qcb,
           coordinator_hint = routed_group;
         }
       }
+      // If every table in the query is replicated (read-only), any single shard
+      // can answer it.  Pick one via round-robin rather than broadcasting to all.
+      if (!route_all_groups && routed_group_set.empty() && !query_tables.empty()) {
+        uint64_t random_group = client_seq_num % static_cast<uint64_t>(ngroups);
+        routed_group_set.insert(random_group);
+        has_coordinator_hint = true;
+        coordinator_hint = random_group;
+      }
     }
 
     if (route_all_groups) {
       Debug("Route query to all groups (table_count=%zu) for query %s", query_tables.size(), query.c_str());
+      // TOOO: Add heuristic for measuring multi shard for auctionmark
       if(query.find("frequent_flyer") != std::string::npos) {
         stats.Increment("single_shard_query");
       } else {
@@ -672,6 +684,10 @@ void Client::QueryInternal(const std::string &query, const query_callback &qcb,
     pendingQuery->queryMsg.clear_initial_target_groups();
     for (const auto &g : routed_groups) {
       pendingQuery->queryMsg.add_initial_target_groups(g);
+    }
+    UW_ASSERT(pendingQuery->queryMsg.initial_target_groups_size() >= 1);
+    if(queryMsg.initial_target_groups_size() > 1){
+      Debug("Query %s is multi shard query", query.c_str());
     }
 
     Debug("[group %i] designated as Query Execution Manager for query [%lu:%lu]", pendingQuery->queryMsg.query_manager(), client_seq_num, query_seq_num);
@@ -903,6 +919,9 @@ void Client::QueryResultCallback(PendingQuery *pendingQuery,
           ReadMessage* add_read = txn.add_read_set();
           *add_read = std::move(read);
         }
+        Debug("[group %lu] QuerySync [%lu:%lu] appended %d reads to read set. Total txn read set size: %d for query %s",
+            group, pendingQuery->queryMsg.query_seq_num(), pendingQuery->version, query_read_set->read_set_size(), txn.read_set_size(),
+            pendingQuery->queryMsg.query_cmd().c_str());
         //Merge all deps as well. Note: Optimistic Id's were already reverted back to real tx-ids at this point. (Must ensure that all dep is on correct txn - cannot be optimistic anymore)
         for(auto &dep : *query_read_set->mutable_deps()){
           proto::Dependency *add_dep = txn.add_deps();
@@ -1250,7 +1269,7 @@ void Client::Commit(commit_callback ccb, commit_timeout_callback ctcb,
       catch(...) {
         Debug("Preemptive Abort: Trying to commit a transaction with 2 different reads for the same key");
 
-        Debug("ABORT[%lu:%lu]", client_id, client_seq_num);
+        Debug("ABORT[%lu:%lu] reason: read same key twice with differing values (preemptive abort)", client_id, client_seq_num);
         if(!params.query_params.mergeActiveAtClient) Panic("Without Client-side query merge Client should never read same key twice");
 
         for (auto group : txn.involved_groups()) {
@@ -1730,7 +1749,7 @@ void Client::Writeback(PendingRequest *req) {
     struct timespec ts_start;
     clock_gettime(CLOCK_MONOTONIC, &ts_start);
     commit_end_ms = ts_start.tv_sec * 1000 * 1000 + ts_start.tv_nsec / 1000;
-    
+
     //Should not take more than 1 ms (already generous) to parse and prepare.
     auto duration = commit_end_ms - commit_start_ms;
     //Warning("     Transaction commit latency in us [%d]", duration);
@@ -1762,8 +1781,11 @@ void Client::Writeback(PendingRequest *req) {
     }
     case proto::ABORT: {
       result = ABORTED_SYSTEM;
-      Debug("WRITEBACK[%lu:%lu][%s] ABORT.", client_id, req->id,
-          BytesToHex(req->txnDigest, 16).c_str());
+      const bool queryHashDigest = params.query_params.signClientQueries && params.query_params.cacheReadSet && params.hashDigest;
+      Debug("WRITEBACK[%lu:%lu][%s] ABORT. reason: replicas returned ABORT decision (concurrency-control conflict) during writeback. %s. %s", client_id, req->id,
+          BytesToHex(req->txnDigest, 16).c_str(),
+          FormatTxnReadSetForWarning(req->txn.read_set()).c_str(),
+          FormatTxnQueryIdsForWarning(req->txn, queryHashDigest).c_str());
       break;
     }
     default: {
@@ -1800,13 +1822,13 @@ void Client::Writeback(PendingRequest *req) {
     }
     if(failureEnabled && result == ABORTED_SYSTEM){ //--> breaks overall tput???
       stats.Increment("total_abort_byz", 1);
-      Debug("aborted system byz");
+      Debug("ABORT[%lu:%lu] reason: system abort (byz/failure-enabled client)", client_id, req->id);
       //stats.Increment("total_user_abort_orig_abort", 1);
       //result = ABORTED_USER;
     }
     else if(!failureEnabled && result == ABORTED_SYSTEM){ //--> breaks overall tput???
       stats.Increment("total_abort_honest", 1);
-      Debug("total abort honest");
+      Debug("ABORT[%lu:%lu] reason: system abort (honest client)", client_id, req->id);
       //result = ABORTED_USER;
     }
     req->ccb(result);
@@ -1840,10 +1862,10 @@ void Client::Abort(abort_callback acb, abort_timeout_callback atcb,
 
     uint64_t ns = Latency_End(&executeLatency);
 
-    Debug("ABORT[%lu:%lu]", client_id, client_seq_num);
+    Debug("ABORT[%lu:%lu] reason: application/user-initiated abort", client_id, client_seq_num);
 
     for (auto group : txn.involved_groups()) {
-      bclient[group]->Abort(client_seq_num, txn.timestamp(), txn); 
+      bclient[group]->Abort(client_seq_num, txn.timestamp(), txn);
     }
 
     ClearTxnQueries();
@@ -1868,11 +1890,13 @@ void Client::FailureCleanUp(PendingRequest *req) {
       result = COMMITTED;
     } else {
       result = ABORTED_USER;
+      Debug("ABORT[%lu:%lu] reason: injected CLIENT_CRASH failure with non-commit P1 decision", client_id, req->id);
       //result = ABORTED_SYSTEM;
     }
   } else {
     // always report ABORT for equivocation
     result = ABORTED_USER;
+    Debug("ABORT[%lu:%lu] reason: injected client EQUIVOCATE failure (always reports abort)", client_id, req->id);
     //result = ABORTED_SYSTEM;
 
   }
@@ -1931,7 +1955,7 @@ void Client::ForwardWBcallback(uint64_t txnId, int group, proto::ForwardWritebac
     }
     case proto::ABORT: {
       result = ABORTED_SYSTEM;
-      Debug("WRITEBACK[%lu:%lu][%s] ABORT.", client_id, req->id,
+      Debug("WRITEBACK[%lu:%lu][%s] ABORT. reason: forwarded writeback carried ABORT decision", client_id, req->id,
           BytesToHex(req->txnDigest, 16).c_str());
       break;
     }

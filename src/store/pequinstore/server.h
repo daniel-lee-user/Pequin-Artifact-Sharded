@@ -48,6 +48,7 @@
 #include "store/pequinstore/table_store_interface.h"
 #include "store/pequinstore/table_store_interface_toy.h"
 #include "store/pequinstore/table_store_interface_peloton.h"
+#include "store/pequinstore/table_store_interface_sharded.h"
 //#include "store/pequinstore/sql_interpreter.h"
 #include <sys/time.h>
 
@@ -355,6 +356,7 @@ class Server : public TransportReceiver, public ::Server, public PingServer {
         is_waiting = false;
         started_sync = false;
         waiting_sync = false;
+        sync_deferred_dispatch = false;
         // fanout_started = false;
         // fanout_is_decomposed = false;
         // fanout_root_query_cmd.clear();
@@ -362,6 +364,7 @@ class Server : public TransportReceiver, public ::Server, public PingServer {
         // has_relay_fragment_id = false;
         // relay_fragment_id = 0;
         has_tentative_result = false;
+        merged_fragment_read_sets = false; //new retry version rebuilds the read set from scratch
         local_fragment_payloads.clear();
         // relay_query_id.clear();
         // pending_remote_groups.clear();
@@ -478,6 +481,12 @@ class Server : public TransportReceiver, public ::Server, public PingServer {
       uint64_t relay_fragment_id = 0;
       bool has_tentative_result = false;
       bool sent_reply = false;
+      // Guards MergeFragmentReadSetsIntoResult against running more than once per retry
+      // version. AppendReadSet is a pure append, so a second merge duplicates every remote
+      // fragment's reads/deps/predicates in the reply. SendQueryReply can legitimately be
+      // entered several times for one query (direct-send tentative pass, sync reply after a
+      // regular reply), so the merge must be idempotent on its own.
+      bool merged_fragment_read_sets = false;
       bool forwarded_og_query = false;
       bool only_stitch = false;
       uint64_t start_query = 0;
@@ -493,6 +502,12 @@ class Server : public TransportReceiver, public ::Server, public PingServer {
       std::map<uint64_t, std::string> local_fragment_payloads;
       std::unordered_map<uint64_t, std::string> local_fragment_table_names;
       std::unordered_map<uint64_t, std::string> fanout_fragment_table_names;
+      // SQL last dispatched for each remote deferred fragment id. Lets a sync-path
+      // re-dispatch tell whether the re-bound SQL matches the query whose payload is
+      // already cached: if so the target shard would dedup a fresh dispatch (same
+      // queryId, already executed_query) and never reply, so the cached payload must be
+      // reused rather than re-fetched. See DispatchDeferredQueries.
+      std::unordered_map<uint64_t, std::string> remote_fragment_sql;
       std::unordered_map<uint64_t, proto::ReadSet> remote_fragment_read_sets;
       // std::map<uint64_t, proto::LocalSnapshot> remote_fragment_snapshots;
       std::unordered_map<uint64_t, std::string> remote_fragment_hashes;
@@ -506,11 +521,38 @@ class Server : public TransportReceiver, public ::Server, public PingServer {
       std::unordered_set<uint64_t> client_query_verification;
       std::vector<std::pair<std::string, std::string>> deferred_local_fragments;
       std::vector<std::pair<std::string, std::string>> local_non_deferred_fragments;
+      std::vector<PequinShardSubqueryFragment> deferred_queries;
       std::unordered_map<uint64_t, DeferredStruct> deferred_probe_meta;
+      uint64_t deferred_fragment_id_base = 0;
       uint64_t this_local_fragment = 0;
+
+      // Local deferred fragments dispatched (and executed) during eager exec. Recorded so
+      // the sync (snapshot) path can re-execute them against the materialized snapshot and
+      // re-append their reads: the eager path appends these reads directly to the result
+      // read set, but the sync path's QueryReadSetMgr clears that read set and does not
+      // re-run DispatchDeferredQueries, so otherwise the deferred reads would be lost.
+      struct SyncLocalDeferredFragment { uint64_t fragment_id; std::string table_name; std::string sql; };
+      std::vector<SyncLocalDeferredFragment> sync_local_deferred_fragments;
+      // Set when the sync (snapshot) retry path re-dispatches deferred fragments and at
+      // least one of them is remote. Tells the async fragment-completion handlers
+      // (HandleShardedQueryResultData / RunRemainingLocalFragments) to finalize the query
+      // via a sync reply (merge + SendQueryReply(..., true)) instead of the eager path.
+      bool sync_deferred_dispatch = false;
+      // Per-row point-query join alignment (populated by DispatchDeferredQueries when a
+      // single deferred table is probed with one point query per driving-result row).
+      // Lets ExecMultiShardQuery merge the deferred results positionally against the
+      // driving rows instead of running a nested-loop join.
+      bool point_query_aligned = false;
+      std::string point_query_driving_table;
+      std::string point_query_deferred_table;
+      uint64_t point_query_driving_fragment_id = 0;
+      uint64_t point_query_num_rows = 0;
+      // driving row index -> point-query fragment id(s) probing the deferred table for that row.
+      std::map<uint64_t, std::vector<uint64_t>> point_query_row_to_fragments;
 
       // Query profiling state (monotonic microseconds).
       // uint64_t profile_query_start_us = 0;
+      uint64_t start_dispatch_deferred_us = 0; 
       // bool profile_cross_shard = false;
       // uint64_t profile_split_start_us = 0;
       // uint64_t profile_split_end_us = 0;
@@ -665,6 +707,12 @@ class Server : public TransportReceiver, public ::Server, public PingServer {
     std::string ExecQuery(QueryReadSetMgr &queryReadSetMgr, QueryMetaData *query_md, bool read_materialized = false, bool eager = false);
     std::string ExecMultiShardQuery(QueryMetaData *query_md, proto::QueryResult *result, bool recreate_table = false);
     void ExecQueryEagerly(queryMetaDataMap::accessor &q, QueryMetaData *query_md, const std::string &queryId);
+    // sync_phase distinguishes the snapshot-path dispatch from the eager one. Both can run
+    // for the same query at the same retry version (and therefore the same req_id), so the
+    // flag is folded into the per-fragment relay req id to keep the two rounds distinct.
+    void DispatchDeferredQueries(QueryMetaData *query_md, const std::string &queryId,
+                                 bool sync_phase = false);
+    void ClearMultiShardFanoutMetadata(QueryMetaData *query_md);
     void HandleSyncCallback(queryMetaDataMap::accessor &q, QueryMetaData *query_md, const std::string &queryId);
     void SendQueryReply(QueryMetaData *query_md, bool sync_reply = false);
     bool SendingIntermediateQueryResult(QueryMetaData *query_md, proto::QueryResult *result);
@@ -1457,6 +1505,7 @@ class Server : public TransportReceiver, public ::Server, public PingServer {
   mean_tracker deferred_query_executor_tracker;
   mean_tracker create_temp_tracker;
   mean_tracker premerge_tracker;
+  mean_tracker deferred_query_merge_tracker;
   uint64_t count = 0;
   // mean_tracker merge_snapshot_tracker;
 

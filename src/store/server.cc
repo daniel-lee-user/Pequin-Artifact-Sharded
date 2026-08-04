@@ -232,14 +232,16 @@ const std::string partitioner_args[] = {
   "warehouse_dist_items",
   "warehouse",
   "rw_sql",
-  "seats_sql"
+  "seats_sql",
+  "auctionmark_sql"
 };
 const partitioner_t parts[] {
   DEFAULT,
   WAREHOUSE_DIST_ITEMS,
   WAREHOUSE,
   RW_SQL,
-  SEATS_SQL
+  SEATS_SQL,
+  AUCTIONMARK_SQL
 };
 static bool ValidatePartitioner(const char* flagname,
     const std::string &value) {
@@ -655,6 +657,11 @@ int main(int argc, char **argv) {
     case SEATS_SQL:
     {
       part = new SeatsSQLPartitioner(unused);
+      break;
+    }
+    case AUCTIONMARK_SQL:
+    {
+      part = new AuctionMarkSQLPartitioner(unused);
       break;
     }
     default:

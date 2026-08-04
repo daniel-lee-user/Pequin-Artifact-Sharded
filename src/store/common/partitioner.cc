@@ -92,6 +92,23 @@ bool TryParseUint64(const std::string &raw, uint64_t &value) {
   return true;
 }
 
+// AuctionMark encodes a UserId as <item_count><offset>, each zero-padded to 10 digits,
+// so the numeric u_id is item_count * 10^10 + offset. 10^10 is even, which means
+// u_id % nshards is decided entirely by the low digits of `offset` -- and the heaviest
+// sellers are exactly the users that sit alone in their item-count bucket, i.e. offset 1.
+// Routing on u_id % nshards therefore correlates the shard with the seller's load: on the
+// sf1 dataset every item-derived table lands ~26.5%/73.5% across 2 shards, and weighting
+// by observed hot-key traffic it is ~5%/95%. Mixing the key first makes the shard
+// independent of the encoding.
+// NOTE: every AuctionMark routing site must apply this, or a row and the queries that look
+// it up will disagree about which shard owns it.
+inline uint64_t MixShardKey(uint64_t x) {  // splitmix64 finalizer
+  x += UINT64_C(0x9E3779B97F4A7C15);
+  x = (x ^ (x >> 30)) * UINT64_C(0xBF58476D1CE4E5B9);
+  x = (x ^ (x >> 27)) * UINT64_C(0x94D049BB133111EB);
+  return x ^ (x >> 31);
+}
+
 bool TryExtractEqColumnValue(const std::string &query_lower,
     const std::string &column_name, uint64_t &value) {
   auto trim = [](const std::string &s) {
@@ -773,7 +790,7 @@ uint64_t AuctionMarkSQLPartitioner::operator()(const std::string &table_name,
     Debug("Does not have route");
     return kAllShardsPartition;
   }
-  return shard_id % nshards;
+  return MixShardKey(shard_id) % nshards;
 }
 
 uint64_t AuctionMarkSQLPartitioner::operator()(const std::string &table_name,
@@ -817,7 +834,7 @@ uint64_t AuctionMarkSQLPartitioner::operator()(const std::string &table_name,
     Panic("AuctionMarkSQLPartitioner failed to parse row-update route. table: %s", table_name.c_str());
     return 0;
   }
-  return shard_id % nshards;
+  return MixShardKey(shard_id) % nshards;
 }
 
 void AuctionMarkSQLPartitioner::GroupValuesByShard(
@@ -841,7 +858,7 @@ void AuctionMarkSQLPartitioner::GroupValuesByShard(
     if (!TryParseUint64(val, shard_id)) {
       out[kAllShardsPartition].push_back(val);
     } else {
-      out[(shard_id % nshards) % ngroups].push_back(val);
+      out[(MixShardKey(shard_id) % nshards) % ngroups].push_back(val);
     }
   }
 }
