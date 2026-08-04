@@ -2,6 +2,8 @@
 Hurray! You have completed the tedious process of installing the binaries and setting up Cloudlab. 
 Next, we will cover how to run experiments in order to re-produce all results. This is a straightforward but time-consuming process.
 
+> **[NOTE -- Penne vs Pesto]** Penne and Pesto are built from the same binary and differ by configuration. A config runs **Penne** when `replication_protocol_settings.use_sharded_db` is `true` (Penne's sharded query engine), and **Pesto** when it is `false` (Peloton-backed storage). `num_shards` / `num_groups` control how many shards the deployment uses; both must be set to the same value. See [Penne-specific configuration](#penne-config) for details, and section [2 - Sharding](#sharding) for the sharded experiments themselves.
+
 Ideally you have good network connectivity to quickly upload binaries to the remote machines and download experiment results. 
 Uploading binaries on high speed connections (e.g at your university) takes a few minutes and needs to be done only once per instantiated Cloudlab experiment -- however, if your uplink speed is low it may take (as I have painstakingly experienced in preparing this documentation for you) several hours. Downloading experiment outputs requires a moderate amount of download bandwidth and is usually quite fast.
 
@@ -50,6 +52,8 @@ Simply specify which benchmark you are uploading, and to how many shards (1, 2 o
 - E.g. use `./upload_data_remote -b 'tpcc' -s 2 -u `fs435`` to upload TPC-C data to 2 shards, with cloudlab user `fs435`
 - TPC-C and 1 shard are default parameters. Check our the script for exact usage!
 
+> :warning: **For Penne (sharded) runs**, the `-s` flag must match the `num_shards` of the config you intend to run. `-s` selects *how many server machines* receive the data (6 for 1 shard, 12 for 2, 18 for 3) -- every one of them receives the **full** data directory. Each server then loads only the rows its own shard owns, filtering at load time with the partitioner for that benchmark (`src/store/common/partitioner.cc`). If you upload for too few shards, the servers in the remaining shards start with an empty database; that surfaces as empty query results rather than as an explicit error.
+
 Note: Benchmark data, by default, is uploaded to `/users/<cloudlab-user>/benchmark_data/`. 
 
 ## (2) Pre-configurations for Hotstuff, BFTSmart, and Postgres <a name="preconfig"></a>
@@ -88,7 +92,7 @@ When evaluating Peloton-HS, Peloton-Smart, or Postgres you will need to complete
 
 ### **Postgres**
 
-> :warning: The experiments reported in the paper were performed with a less clean, manual setup. The new scripts described below should simply processing, but if you run into issues, reach out to us and or follow the old manual instructions
+> :warning: The experiments reported in the Pesto paper were performed with a less clean, manual setup. The new scripts described below should simply processing, but if you run into issues, reach out to us and or follow the old manual instructions
 
 To run an experiment with Postgres you will first need to start a database on your server. 
 To configure Postgres to run in primary backup mode you will additionally need to set up a backup replica, and link the primary and backup.
@@ -135,7 +139,7 @@ First, locate the `postgres_service.sh` script (`usr/local/etc/postgres_service.
 
 ## (3) Using the experiment scripts <a name="scripts"></a>
 
-To run an experiment, you simply need to run: `python3 Pequin-Artifact/experiment-scripts/run_multiple_experiments.py <CONFIG>` using a specified configuration JSON file (see below). The script will load all binaries and configurations onto the remote Cloudlab machines, and collect experiment data upon completion. We have provided experiment configurations for all experiments claimed by the paper, which you can find under `Pequin-Artifact/experiment-configs`. In order for you to use them, you will need to make the following modifications to each file (Ctrl F and Replace in all the configs to save time):
+To run an experiment, you simply need to run: `python3 Pequin-Artifact/experiment-scripts/run_multiple_experiments.py <CONFIG>` using a specified configuration JSON file (see below). The script will load all binaries and configurations onto the remote Cloudlab machines, and collect experiment data upon completion. We have provided experiment configurations for all experiments claimed by the Pesto paper, which you can find under `Pequin-Artifact/experiment-configs`. In order for you to use them, you will need to make the following modifications to each file (Ctrl F and Replace in all the configs to save time):
 
  > **NOTE**: We've added a new option to directly update configuration parameters in all configs. This option has not been thoroughly vetted, so please sanity check that it is working correctly for yourself!!! `experiment-configs/Config-Override-Test` contains a script `update_configs.py` that allows users to specify the parameters they want to change (`user_override.json`). The usage is `python3 update_configs.py <path_to_configs> <override_file> [--dry-run] [--backup]`. In dry run mode no changes are made, and all files that would be changed are printed. In backup mode all existing files that would be changed are backed up to a folder `backup`.
 
@@ -181,7 +185,7 @@ To run an experiment, you simply need to run: `python3 Pequin-Artifact/experimen
          - "client_threads_per_process" specifies the number of client threads run by each client process.  
    - The *absolute total number* of clients used by an experiment is: 
     - **Total clients** *= max(client_total, num_servers x client_node_per_server x client_processes_per_client_node) *x client_threads_per_process*. 
-    - For Pesto (1 shard) "num_servers" = 6, for Peloton (unreplicated) "num_servers" = 1, and for Peloton-SMR "num_servers" = 4.
+    - For Pesto/Penne "num_servers" = 6 x `num_shards` (i.e. 6 at 1 shard, 12 at 2, 18 at 3), for Peloton (unreplicated) "num_servers" = 1, and for Peloton-SMR "num_servers" = 4.
 
    - An example client series:
       - "client_total": [[5, 10, 20, 30, 20]],
@@ -191,6 +195,24 @@ To run an experiment, you simply need to run: `python3 Pequin-Artifact/experimen
 4. Server names:
    - The provided config files use default `server_names`. The name has no meaning in LAN deployments, and serves only as unique identifier (e.g. `us-east-1-0` does not imply where the server will be located). These server names must be consistent with the server names in your deployed CloudLab cluster.
    - If you change the default names, you must also adjust the `server_regions` and `region_rtt_latencies` parameters. Group server names into the region you want to assign them to. The `region_rtt_latencies` values do not matter for LAN deployments; they are placeholders for WAN simulation---see [WAN instructions](#wan-instructions).
+
+#### Penne-specific configuration <a name="penne-config"></a>
+
+Penne and Pesto share one binary; which system you run is decided by the config.
+
+| Parameter | Location in config | Meaning |
+| --- | --- | --- |
+| `use_sharded_db` | `replication_protocol_settings` | `true` runs **Penne** (the sharded query engine in `src/store/pequinstore/sharded-query-engine`). `false` runs **Pesto** (Peloton-backed storage). |
+| `num_shards` | top level | Number of shards the data is partitioned across. |
+| `num_groups` | top level | Number of replica groups. Must equal `num_shards`. |
+| `direct_send_replica` | `replication_protocol_settings` | When `true`, a shard executing a remote fragment replies directly to the requesting replica rather than relaying via the client. |
+| `use_common_coordinator` | `replication_protocol_settings` | When `true`, all fragments of a query are routed through one designated coordinator group rather than electing per-query. |
+
+Notes:
+- `num_shards` and `num_groups` must match, and the number of `server_names` must be `6 x num_shards` (5f+1 replicas per shard at f=1). A mismatch will not be caught up front.
+- Replicas are assigned to groups round-robin over `server_names`: with `num_groups = 2`, servers at even indices form group 0 and odd indices group 1. This matters when reading per-server logs -- `out/server-N/` belongs to group `N % num_groups`.
+- Sharding is orthogonal to the storage engine: `use_sharded_db: false` with `num_shards: 2` runs Pesto across 2 shards, which is a valid (and useful) baseline, but only for workloads whose queries are single-shard.
+- The partitioner for the benchmark decides data placement. It is used identically by clients (query routing), servers (key ownership) and the loader; if you change one, all three change together. See `src/store/common/partitioner.cc`.
   
 #### Starting an experiment:
 You are ready to start an experiment. The JSON configs we used can be found under `Pequin-Artifact/experiment-configs/<PATH>/<config>.json`. **Note that** all microbenchmark configs are Pesto (Pequin) exclusive.
@@ -202,6 +224,8 @@ Optional: To monitor experiment progress you can ssh into a server machine (e.g.
    
 ## (4) Parsing outputs <a name="output"></a>
 After the experiment is complete, the scripts will generate an output folder at your specified `base_local_exp_directory`. Each folder is timestamped. 
+
+> 📓 **Shortcut:** if you just want a throughput/latency curve across a client series, skip to [Collecting and plotting results](#collect) below -- `run_and_collect_results.sh` runs every config in a directory and produces the CSV and plot in one step. The manual routes below are useful for inspecting a single run in detail.
 
 To parse experiment results you have 2 options:
 1. Looking at the `stats.json` file:
@@ -252,13 +276,47 @@ To parse experiment results you have 2 options:
    ![image](https://github.com/user-attachments/assets/71878eec-8e34-4ded-b8b6-0b5aa98c6abb)
 
 
+### Collecting and plotting results <a name="collect"></a>
+
+The `output/` directory is temporary and nests results three levels deep in timestamped folders; `experiment-results/` is the permanent location. Three scripts in `experiment-scripts/` move data between them and turn it into a CSV and a plot.
+
+**1. Collect** -- `./experiment-scripts/collect_results.sh` (no arguments)
+
+Walks `output/`, and for every run copies `out/stats.json` plus the config files into `experiment-results/original/<run-timestamp>/`. Set `COLLECT_LOGS=1` at the top of the script to also copy the client stdout logs.
+
+**2. Analyze and plot** -- `python3 experiment-scripts/analyze_experiment_scripts.py`
+
+Reads `experiment-results/original/`, writes a CSV to `experiment-results/analyzed/csv/` and a plot to `experiment-results/analyzed/plots/`. Each row of the CSV is one client point: `experiment_name, num_clients, timestamp, tput, latency`. `experiment_name` is taken from the config's `analysis_name` field (falling back to `<client_protocol_mode>-<benchmark_name>` if absent) -- this is how a 1-shard and a 2-shard series end up as separate curves on the same graph, so set `analysis_name` distinctly per config (e.g. `penne-1s` vs `penne-2s`) or the runs will be merged into one series.
+
+   Useful flags:
+   - `-t/--analysis_type` -- what to plot. Default `latency_throughput`; also `throughput_time`, `latency_time`, `client_failures`, `norm_tput_bar`, `sig_nosig_tput_bar`, `sig_nosig_lat_bar`, `overheads_lat_cum_bar`, `overheads_lat_grouped_bar`.
+   - `-c/--csv` -- regenerate a plot from an existing CSV instead of re-parsing `original/`. Useful for re-styling a graph without re-collecting.
+   - `-s/-o/-p` -- override the input stats directory, output CSV directory and output plot directory.
+
+   > :warning: Run this from the artifact root -- its default paths (`experiment-results/...`) are relative to the working directory.
+
+**3. Run everything for a benchmark** -- `./experiment-scripts/run_and_collect_results.sh <config-directory> [num-trials]`
+
+Runs *every* `*.json` config in the given directory (`num_trials` times each, default 1), then collects and analyzes, leaving the CSV and plot in `experiment-results/analyzed/`. For example, to run the full sharded AuctionMark sweep (1 shard and 2 shards) and produce a single throughput/latency graph:
+
+```
+./experiment-scripts/run_and_collect_results.sh experiment-configs/Pesto/1-Workloads/Auctionmark/sharded-auctionmark/
+```
+
+The results shipped in `experiment-results/Benchmarks/` were produced this way.
+
+   > :warning: `run_and_collect_results.sh` **deletes `experiment-results/original/*`** after running the experiments and before collecting. Anything you previously collected there is lost. Move results you want to keep into `experiment-results/Benchmarks/` (or elsewhere) first.
+
+   > :warning: `collect_results.sh` and `run_and_collect_results.sh` hardcode `ROOTDIR="$HOME/Pequin-Multi-Shard/Pequin-Artifact/"`. If you cloned the artifact somewhere else, edit that variable at the top of each script.
+
+
 ## (5) Reproducing experiment claims 1-by-1 <a name="exp"></a>
 
 Next, we will go over each experiment individually to provide some pointers. All of our experiment configurations can be found under `experiment-configs`.
 
 <!-- **TODO CHANGE ** 
 We have included our experiment outputs for easy cross-validation of the claimed througput (and latency) numbers under `/sample-output/ValidatedResults`. 
-To directly compare against the numbers reported in our paper please refer to the figures there or the supplied results -- we include rough numbers below as well.  -->
+To directly compare against the numbers reported in the Pesto paper please refer to the figures there or the supplied results -- we include rough numbers below as well.  -->
 
 > :warning: Make sure to have set up a CloudLab experiment (with correct disk images matching your local/controllers package dependencies), built all binaries, and created benchmark data before running (see instructions above).
 
@@ -287,7 +345,7 @@ All systems were evaluated using a single shard, but use different replication f
 All systems using signatures (Pesto, Pesto-unreplicated, Peloton-signed, Peloton-HS, Peloton-Smart) are augmented to make use of the reply batching scheme proposed in Basil: replicas may batch together replies to clients and create a single signature to amortize costs. We defer exact details to Basil. We use a varying reply batch size depending on the load; for low load, it is better to not batch to avoid incurring a batch timeout. 
 <!-- we used very small batch timer by accident because the unit is *microseconds* and not *miliseconds*. However, due to a libevent artifact, timer granularity is only 4ms, so most of the time our timers are implicitly 4ms. -->
 
-Peak throughput reported in the paper corresponds to maximum attained throughput; latency reported corresponds to latency measured at the "ankle" point, i.e. a bit before latency starts to spike.
+Peak throughput reported in the Pesto paper corresponds to maximum attained throughput; latency reported corresponds to latency measured at the "ankle" point, i.e. a bit before latency starts to spike.
 
 > :warning: The `stats.json` file contains aggregate throughput and latency statistics, as well as statistics for individual transaction types (e.g. `new-order` in TPC-C). Make sure that you are looking at the `combined` statistics as described in section [Parsing Outputs](#output)!!
 
@@ -423,7 +481,7 @@ Reported results were roughly (Tput rounded to int, Lat rounded to 1 decimal poi
         
 #### 3.5 **Peloton + Reply Sigs**:  
  
-This system configuration is not shown in the paper, but we include it here for completeness. You may skip it if just trying to reproduce the results in the paper.
+This system configuration is not shown in the Pesto paper, but we include it here for completeness. You may skip it if just trying to reproduce the results in the Pesto paper.
    
     We used a reply batch size of b=4 across all experiments.
    
@@ -665,16 +723,21 @@ Before running Postgres-PB, you must configure BFTSmart using the instructions f
         | Lat (ms)    |  10.6 |  9.4  |  9.1   |  9.2   |  9.7   |  9.7   |  11.7  |  11.7  |  13.3  |  15.6 |  17.6  |  19.4  |
 
 
-### **2 - Sharding**:
+### **2 - Sharding**: <a name="sharding"></a>
 
-In addition to Pesto, we also evaluated CockroachDB (CRDB), a popular production-grade distributed database. We do not compare to Peloton and Postgres as they are not easily shardable.
-For Pesto we scale to 2 and 3 shards; for CockroachDB we scale to 5 and 9 shards (its peak).
+This is Penne's headline experiment. In addition to Penne and Pesto, we also evaluated CockroachDB (CRDB), a popular production-grade distributed database. We do not compare to Peloton and Postgres as they are not easily shardable.
+For Penne and Pesto we scale to 2 and 3 shards; for CockroachDB we scale to 5 and 9 shards (its peak).
 
-> **[NOTE]** We cannot shard the Peloton baselines. The DB is effectively a blackbox and does not have innate support for sharding. Postgres supports native table partitioning, but not horizontal sharding; one may work around this using the Foreign Data Wrapper (FDW) interface or the Citus extension, but we opted against it for simplicity. CRDB, in contrast, supports automatic sharding which is why we selected it for this experiment. Pesto's commit process supports sharding by design, as it integrates concurrency control and 2PC. Our Pesto prototype, however, does not support distributed queries (i.e. it supports only queries that are satisfied by a single shard); we thus can currently only shard TPC-C, but not Seats or Auctionmark.  
+> **[NOTE]** We cannot shard the Peloton baselines. The DB is effectively a blackbox and does not have innate support for sharding. Postgres supports native table partitioning, but not horizontal sharding; one may work around this using the Foreign Data Wrapper (FDW) interface or the Citus extension, but we opted against it for simplicity. CRDB, in contrast, supports automatic sharding which is why we selected it for this experiment.
 
-We report below the peak reported throughput. The configuration files referened run a series of client loads to find the peak.
+> **[NOTE -- what Penne changes]** Pesto's commit process supports sharding by design, as it integrates concurrency control and 2PC, but its *query execution* is single-shard: a query must be answerable from one shard's data. TPC-C partitions cleanly by warehouse and so could be sharded, but Seats and AuctionMark -- both dominated by range queries and cross-table joins -- could not. Penne adds distributed query processing (fragment decomposition, cross-shard dispatch, and merge), which is what makes the AuctionMark and Seats sharding experiments below possible at all. Both are new relative to the Pesto artifact.
 
-#### 1. Pesto
+We report below the peak reported throughput. The configuration files referenced run a series of client loads to find the peak.
+
+> 📓 Each sharded workload below has its own config *directory*, so you can run the whole 1-shard/2-shard sweep and get a single throughput-latency graph with one command:
+> `./experiment-scripts/run_and_collect_results.sh <config-directory>` -- see [Collecting and plotting results](#collect). The numbers in the tables below were produced this way; the resulting CSVs are checked in under `experiment-results/Benchmarks/`.
+
+#### 1. Penne / Pesto
 
 > :warning: To run a sharded setup you need to make sure that you have allocated enough machines on CloudLab. 1 shard requires 6 servers, 2 shards 12 servers, and 3 shards 18 servers. Make sure your server names match those in the contained configs (param `server_names`).
 
@@ -682,7 +745,9 @@ We report below the peak reported throughput. The configuration files referened 
 > :warning: Make sure to *upload* all benchmark data to all servers. When calling `./upload_data_remote -b 'tpcc' -s 2` use the -s flag to pass the number of shards you are using!
 
 
-    Use the following three configs:
+**(a) TPC-C** -- shardable by both systems, so this isolates the cost of Penne's query engine against Pesto's Peloton-backed one.
+
+    Pesto (`use_sharded_db: false`):
     - 1 shard: `experiment-configs/Pesto/1-Workloads/TPCC/LAN/Pequin-TPCC-SQL-20wh.json` (you do not need to re-run this, it is the same as reported above!!)
     - 2 shards: `experiment-configs/Pesto/1-Workloads/TPCC/LAN/Pequin-TPCC-SQL-20wh-2s.json`
     - 3 shards: `experiment-configs/Pesto/1-Workloads/TPCC/LAN/Pequin-TPCC-SQL-20wh-3s.json`
@@ -692,6 +757,56 @@ We report below the peak reported throughput. The configuration files referened 
     | #Shards     |   1   |   2   |   3   |  
     |-------------|-------|-------|-------|
     | Tput (tx/s) | 1784  | 2934  | 3949  |
+
+    Penne (`use_sharded_db: true`):
+    - 1 shard: `experiment-configs/Pesto/1-Workloads/TPCC/SHARDED-DB/Pesto-TPCC-SQL-20wh-sharded.json`
+    - 2 shards: `experiment-configs/Pesto/1-Workloads/TPCC/SHARDED-DB/Pesto-TPCC-SQL-20wh-2s-peloton.json` (companion Pesto config at the same shard count, for the direct comparison)
+
+    Measured peak throughput, with latency at the "ankle" point (`experiment-results/Benchmarks/TPCC/latency_throughput-2026-05-14-21-41-09.csv`):
+
+    |             | Pesto, 1 shard | Pesto, 2 shards | Penne, 1 shard | Penne, 2 shards |
+    |-------------|----------------|-----------------|----------------|-----------------|
+    | Peak tput (tx/s) |  1774     |  2818           |  2813          |  4624           |
+    | @ clients   |  32            |  55             |  36            |  90             |
+    | Ankle latency (ms) | 11.9    | 14.1            |  9.9           | 10.9            |
+
+    Penne scales 1.64x from 1 to 2 shards (Pesto: 1.59x), and is 1.59x Pesto's peak at one shard, 1.64x at two. The single-shard gap is the sharded query engine replacing the Peloton-backed storage layer -- the scalability does not come at the cost of single-shard performance.
+
+**(b) AuctionMark** -- *not shardable by Pesto*; requires Penne's distributed queries.
+
+    - 1 shard: `experiment-configs/Pesto/1-Workloads/Auctionmark/sharded-auctionmark/Pequin-Auction-sf1.json`
+    - 2 shards: `experiment-configs/Pesto/1-Workloads/Auctionmark/sharded-auctionmark/Pequin-Auction-sf1-2s.json`
+    - `-low` variants of each config run a reduced client series, useful for a quick sanity check before committing to the full sweep.
+
+    Measured peak throughput (`experiment-results/Benchmarks/Auctionmark/latency_throughput-2026-08-04-11-52-40.csv`):
+
+    | #Shards            |   1   |   2   |
+    |--------------------|-------|-------|
+    | Peak tput (tx/s)   | 7157  | 10450 |
+    | @ clients          |  40   |  96   |
+    | Ankle latency (ms) |  4.2  |  5.2  |
+
+    Scaling 1 -> 2 shards: 1.46x.
+
+    > :warning: The 1-shard series stops at 40 clients and throughput is still rising there (6924 tx/s at 35 clients -> 7157 at 40), so the 1-shard peak is likely understated and the 1.46x figure is correspondingly optimistic. Extend the `client_total` series in the 1-shard config until throughput flattens before reporting this number.
+
+**(c) Seats** -- *not shardable by Pesto*; requires Penne's distributed queries.
+
+    - 1 shard: `experiment-configs/Pesto/1-Workloads/Seats/sharded-db/Pequin-Seats-sf1-mydb.json`
+    - 2 shards: `experiment-configs/Pesto/1-Workloads/Seats/2shards-sharded-db/Pequin-Seats-sf1-2s.json`
+    - 2 shards, direct replica-to-replica fragment replies: `experiment-configs/Pesto/1-Workloads/Seats/2shards-direct-send/Pequin-Seats-sf1-2s.json` (`direct_send_replica: true`)
+
+    Measured peak throughput (`experiment-results/Benchmarks/Seats/latency_throughput-2026-05-19-16-27-51.csv`):
+
+    | #Shards            |   1   |   2   |
+    |--------------------|-------|-------|
+    | Peak tput (tx/s)   | 9405  | 14686 |
+    | @ clients          |  90   |  90   |
+    | Ankle latency (ms) |  4.2  |  4.1  |
+
+    Scaling 1 -> 2 shards: 1.56x. Both series have flattened by 90 clients (1 shard: 9311 -> 9405 over the last step; 2 shards: 14678 -> 14686), so both peaks are converged.
+
+> 📓 **Interpreting a sharded run.** The per-shard split of work is the first thing to check when throughput does not scale. Servers are assigned to groups round-robin, so `out/server-N/` belongs to group `N % num_groups`. A large gap in per-group work usually means data placement is skewed rather than that the protocol is at fault -- verify the partitioner before chasing the query path.
 
 
 #### 2. CRDB
@@ -889,7 +1004,7 @@ The reported results on the uniform workoad U were:
         | Lat (ms)    |  8.2   |  8.1   |  8.3   |  8.5   |  8.7   |  9.4   |  12.1  |
 
 
-> **Note**: We additionally ran an experiment (not shown in the paper) that runs a fault-free experiment with fast path disabled (config `Uniform-NoFP.json`). The resulting performance is pretty much equivalent to running with replica failure (`U-NoFP`).
+> **Note**: We additionally ran an experiment (not shown in the Pesto paper) that runs a fault-free experiment with fast path disabled (config `Uniform-NoFP.json`). The resulting performance is pretty much equivalent to running with replica failure (`U-NoFP`).
 
 
 The reported results on the Zipfian workoad Z were:
@@ -929,7 +1044,7 @@ The reported results on the Zipfian workoad Z were:
 
        
 
-## Other experiments, not in the paper
+## Other experiments, not in the Pesto paper
 
 ### Using higher replication factors
 By default, all of our experiments use fault tolerance f=1. To use higher replication degrees simply adjust the config parameter `fault_tolerance` and update the `server_names` accordingly. Update also `server_regions` and `region_rtt_latencies` if necessary to match your server naming.
@@ -938,7 +1053,7 @@ We include an example config for Pesto with f=2 on TPC-C in `experiment-configs/
 
 ### WAN instructions
 Our experiment setup allows simulation of wide area network (WAN) latencies. 
-We opted to omit WAN experiments in the paper because (1) contention bottlnecked workloads (like TPCC) incur very poor performance unless configured with large data sets (which slows down experiment initialization substantially), and (2) the Peloton-SMR prototypes perform even worse as latency rises.
+We opted to omit WAN experiments in the Pesto paper because (1) contention bottlnecked workloads (like TPCC) incur very poor performance unless configured with large data sets (which slows down experiment initialization substantially), and (2) the Peloton-SMR prototypes perform even worse as latency rises.
 
 If you are nonetheless interested in using the codebase to simulate WAN experiments, you need to do the following:
 

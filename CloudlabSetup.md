@@ -40,7 +40,9 @@ Since experiments require a fairly large number of machines, you may have to cre
 (The example below was taken for a project named "morty". Replace this with your project name.)
 ![image](https://user-images.githubusercontent.com/42611410/129491361-b13ef31b-707b-4e02-9c0f-800e6d9b4def.png)
 
-Our profile by default allocates 18 servers (36 total machines), enough to run Pesto on TPCC for 3 shards. Most experiments, however, do not need this many machines: if you cannot get access to enough machines, simply use 6 server machines (remove the trailing 12 server names from the profile, i.e. keep only `['us-east-1-0', 'us-east-1-1', 'us-east-1-2', 'eu-west-1-0', 'eu-west-1-1', 'eu-west-1-2']`). This suffices to run all but the sharding experiment. 
+Our profile by default allocates 18 servers (36 total machines), enough to run Penne for 3 shards. Most experiments, however, do not need this many machines: if you cannot get access to enough machines, simply use 6 server machines (remove the trailing 12 server names from the profile, i.e. keep only `['us-east-1-0', 'us-east-1-1', 'us-east-1-2', 'eu-west-1-0', 'eu-west-1-1', 'eu-west-1-2']`). This suffices to run all single-shard experiments, but not the sharding experiment.
+
+> :warning: Penne's sharding experiments (section "2 - Sharding" in [Running Experiments](RunningExperiments.md)) need 6 servers **per shard**: 12 machines for the 2-shard AuctionMark and Seats configs, and 18 for 3 shards. The server names in your CloudLab profile must match the `server_names` list in the config you intend to run.
 
 Note, that the names are just placeholder names and do NOT correspond to real region placement. To emulate WAN latencies our experiment configs allow assigning ping latencies to sever-names.
 
