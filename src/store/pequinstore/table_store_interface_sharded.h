@@ -25,12 +25,36 @@ class Partitioner;
 // (which have include-guard collisions with the Peloton query engine).
 namespace sharddb {
 namespace catalog { class Catalog; }
-namespace pipeline { class ExecutionPipeline; }
+namespace pipeline { class ExecutionPipeline; struct ShardSubqueryFragment; }
 namespace executor { class ExecutionResult; }
 namespace type { enum class TypeId; }
 }
 
 namespace pequinstore {
+
+struct PequinShardSubqueryFragment {
+  uint64_t target_group = 0;
+  std::string table_name;
+  std::string sql;
+  // NEW: if non-empty, this fragment cannot be routed/executed until the
+  // listed dependency fragments (by index into the returned vector) complete.
+  // 'sql' for a dependent fragment is a template containing "{value}"
+  // placeholders to be substituted with values from dependency results.
+  std::vector<size_t> depends_on;
+  // Column name(s) from the dependency fragment's result needed to fill
+  // the template, in order.
+  std::vector<std::string> dependency_columns;
+  // Source table(s) for each entry in dependency_columns (parallel vector).
+  // Used to build "table.col" qualified candidates when searching the payload,
+  // because multi-table join results store qualified column names.
+  std::vector<std::string> dependency_source_tables;
+  // Primary shard-key column in the dependent table (routing, single-column compat).
+  std::string dependent_predicate_column;
+  // All destination columns in the dependent table that have join conditions,
+  // parallel to dependency_columns / dependency_source_tables.
+  // When non-empty, DispatchDeferredQueries builds WHERE col_i IN (...) for each entry.
+  std::vector<std::string> dependent_predicate_columns;
+};
 
 class ShardedTableStore : public TableStore {
  public:
@@ -81,7 +105,7 @@ class ShardedTableStore : public TableStore {
 
         void SetRoutingContext(Partitioner *partitioner, uint64_t num_shards, uint64_t num_groups);
 
-        std::vector<std::tuple<uint64_t, std::string, std::string>> DecomposeIntoShardSubqueries(
+        std::vector<PequinShardSubqueryFragment> DecomposeIntoShardSubqueries(
             const std::string &query_statement,
             uint64_t local_group,
             bool &only_stitch,
@@ -93,9 +117,21 @@ class ShardedTableStore : public TableStore {
             const std::string &query_statement,
             uint64_t local_group);
 
+        // Positional (per-row) join alignment produced by the point-query dispatch path.
+        // When supplied to MergeJoinPayloads, each driving row is joined against the
+        // result of the point query issued for that exact row, avoiding a nested-loop join.
+        struct PointQueryJoinAlignment {
+            bool valid = false;
+            std::string driving_table;                                   // table whose rows drove the point queries
+            std::string deferred_table;                                  // probed (point-queried) table
+            std::string driving_payload;                                 // single payload, one row per driving result row
+            std::vector<std::vector<std::string>> deferred_payloads_by_row; // index = driving row -> point-query result payload(s)
+        };
+
         bool MergeJoinPayloads(const std::string &original_query,
             const std::unordered_map<std::string, std::vector<std::string>> &table_payloads,
-            std::string &merged_result);
+            std::string &merged_result, uint64_t local_group,
+            const PointQueryJoinAlignment *aligned = nullptr);
 
         bool MergeShardResultsAndReExecute(
             const std::string &original_query,

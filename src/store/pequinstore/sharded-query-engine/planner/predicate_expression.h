@@ -97,7 +97,12 @@ class ComparisonExpression : public PredicateExpression {
     std::string out = table_name_.empty() ? "" : table_name_ + ".";
     out += column_name_ + " " + PredicateOpToString(type_);
     if (type_ != PredicateExprType::COMPARE_IS_NULL && type_ != PredicateExprType::COMPARE_IS_NOT_NULL) {
-        out += " " + value_.ToString(); // Assuming type::Value has ToString()
+      auto tid = value_.GetTypeId();
+      if (tid == type::TypeId::VARCHAR || tid == type::TypeId::VARBINARY) {
+        out += " '" + value_.ToString() + "'";
+      } else {
+        out += " " + value_.ToString();
+      }
     }
     return out;
   }
@@ -167,7 +172,13 @@ class InExpression : public PredicateExpression {
   std::string ToString() const override {
     std::string out = column_name_ + " IN (";
     for (size_t i = 0; i < values_.size(); ++i) {
-      out += values_[i].ToString() + (i == values_.size() - 1 ? "" : ", ");
+      auto tid = values_[i].GetTypeId();
+      if (tid == type::TypeId::VARCHAR || tid == type::TypeId::VARBINARY) {
+        out += "'" + values_[i].ToString() + "'";
+      } else {
+        out += values_[i].ToString();
+      }
+      out += (i == values_.size() - 1 ? "" : ", ");
     }
     out += ")";
     return out;
@@ -198,6 +209,10 @@ class BetweenExpression : public PredicateExpression {
   }
 
   std::string ToString() const override {
+    auto tid = lower_.GetTypeId();
+    if (tid == type::TypeId::VARCHAR || tid == type::TypeId::VARBINARY) {
+      return column_name_ + " BETWEEN '" + lower_.ToString() + "' AND '" + upper_.ToString() + "'";
+    }
     return column_name_ + " BETWEEN " + lower_.ToString() + " AND " + upper_.ToString();
   }
 

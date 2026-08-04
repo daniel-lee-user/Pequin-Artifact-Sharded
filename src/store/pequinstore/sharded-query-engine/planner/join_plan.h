@@ -20,7 +20,9 @@ enum class JoinAlgorithm {
 
 /// Represents a single equality join key pair (left_col = right_col).
 struct JoinKeyPair {
+  std::string left_table;   // owning table for left_column (empty = infer from context)
   std::string left_column;
+  std::string right_table;  // owning table for right_column (empty = infer from context)
   std::string right_column;
 };
 

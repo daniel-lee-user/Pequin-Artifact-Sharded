@@ -62,71 +62,6 @@ const char* PlanTypeToString(planner::PlanType type) {
   }
 }
 
-// std::string JoinStringsSample(const std::vector<std::string>& values, size_t max_items = 8) {
-//   std::ostringstream oss;
-//   oss << "[";
-//   const size_t count = std::min(values.size(), max_items);
-//   for (size_t i = 0; i < count; ++i) {
-//     if (i > 0) {
-//       oss << ", ";
-//     }
-//     oss << values[i];
-//   }
-//   if (values.size() > max_items) {
-//     oss << ", ...";
-//   }
-//   oss << "]";
-//   return oss.str();
-// }
-
-// std::string BuildResultSample(const executor::ExecutionResult& exec_result,
-//                               size_t max_rows = 2,
-//                               size_t max_cols = 8) {
-//   std::ostringstream oss;
-
-//   if (exec_result.IsJoinResult()) {
-//     const auto materialized = exec_result.MaterializeJoinResult();
-//     oss << "join_rows=" << materialized.size();
-//     const size_t rows_to_print = std::min(materialized.size(), max_rows);
-//     for (size_t r = 0; r < rows_to_print; ++r) {
-//       oss << " row" << r << "=[";
-//       const size_t cols_to_print = std::min(materialized[r].size(), max_cols);
-//       for (size_t c = 0; c < cols_to_print; ++c) {
-//         if (c > 0) {
-//           oss << ", ";
-//         }
-//         oss << materialized[r][c].ToString();
-//       }
-//       if (materialized[r].size() > max_cols) {
-//         oss << ", ...";
-//       }
-//       oss << "]";
-//     }
-//     return oss.str();
-//   }
-
-//   const size_t rows_to_print = std::min(exec_result.result_rows.size(), max_rows);
-//   for (size_t r = 0; r < rows_to_print; ++r) {
-//     const auto& row = exec_result.result_rows[r];
-//     oss << " row" << r << "=[";
-//     const size_t cols_to_print = std::min(row.Size(), max_cols);
-//     for (size_t c = 0; c < cols_to_print; ++c) {
-//       if (c > 0) {
-//         oss << ", ";
-//       }
-//       oss << row.GetStringValue(c);
-//     }
-//     if (row.Size() > max_cols) {
-//       oss << ", ...";
-//     }
-//     oss << "]";
-//   }
-//   if (rows_to_print == 0) {
-//     oss << " rows=[]";
-//   }
-//   return oss.str();
-// }
-
 std::string NormalizeJoinColumnName(std::string name) {
   if (name.empty()) {
     return name;
@@ -241,6 +176,185 @@ bool HasResidualPredicate(const planner::AbstractPlan* plan) {
     if (HasResidualPredicate(child.get())) return true;
   }
   return false;
+}
+
+// ---------------------------------------------------------------------------
+// Helpers for CollectUnresolvedCrossTableJoinKeys
+// ---------------------------------------------------------------------------
+
+// Walk a predicate tree and record "lowercase_table.lowercase_col" for every
+// column = <literal> equality found.
+static void CollectLiteralEqualitiesFromPredicate(
+    const planner::PredicateExpression* pred,
+    const std::string& default_table,
+    std::unordered_set<std::string>& out) {
+  if (!pred) return;
+  using planner::PredicateExprType;
+  if (pred->GetType() == PredicateExprType::COMPARE_EQUAL) {
+    auto* cmp = dynamic_cast<const planner::ComparisonExpression*>(pred);
+    if (cmp) {
+      std::string tbl = cmp->GetTableName().empty() ? default_table : cmp->GetTableName();
+      std::string col = NormalizeJoinColumnName(cmp->GetColumnName());
+      std::transform(tbl.begin(), tbl.end(), tbl.begin(),
+                     [](unsigned char c){ return std::tolower(c); });
+      if (!tbl.empty() && !col.empty()) out.insert(tbl + "." + col);
+      return;
+    }
+  }
+  auto* bin = dynamic_cast<const planner::BinaryLogicalExpression*>(pred);
+  if (bin) {
+    CollectLiteralEqualitiesFromPredicate(bin->GetLeft(),  default_table, out);
+    CollectLiteralEqualitiesFromPredicate(bin->GetRight(), default_table, out);
+    return;
+  }
+  auto* unary = dynamic_cast<const planner::UnaryLogicalExpression*>(pred);
+  if (unary) CollectLiteralEqualitiesFromPredicate(unary->GetChild(), default_table, out);
+}
+
+// Visit every scan-level filter predicate in the plan tree and accumulate
+// "table.col" strings for columns constrained by literal equalities.
+static void CollectStaticColsFromPlan(
+    const planner::AbstractPlan* plan,
+    std::unordered_set<std::string>& static_cols) {
+  if (!plan) return;
+  using planner::PlanType;
+  switch (plan->GetType()) {
+    case PlanType::SeqScan: {
+      auto* s = dynamic_cast<const planner::SeqScanPlan*>(plan);
+      if (s) CollectLiteralEqualitiesFromPredicate(
+                  s->GetPredicateExpression(), s->GetTableName(), static_cols);
+      break;
+    }
+    case PlanType::IndexScan: {
+      auto* s = dynamic_cast<const planner::IndexScanPlan*>(plan);
+      if (s) CollectLiteralEqualitiesFromPredicate(
+                  s->GetPredicate(), s->GetTableName(), static_cols);
+      break;
+    }
+    case PlanType::Join: {
+      auto* j = dynamic_cast<const planner::JoinPlan*>(plan);
+      if (j) {
+        if (j->HasLeftChildPlan())
+          CollectStaticColsFromPlan(j->GetLeftChildPlan(), static_cols);
+        else if (!j->GetTable1().empty() && j->GetLeftFilterPredicate())
+          CollectLiteralEqualitiesFromPredicate(
+              j->GetLeftFilterPredicate(), j->GetTable1(), static_cols);
+
+        if (j->HasRightChildPlan())
+          CollectStaticColsFromPlan(j->GetRightChildPlan(), static_cols);
+        else if (!j->GetTable2().empty() && j->GetRightFilterPredicate())
+          CollectLiteralEqualitiesFromPredicate(
+              j->GetRightFilterPredicate(), j->GetTable2(), static_cols);
+      }
+      break;
+    }
+    default: break;
+  }
+  for (const auto& child : plan->GetChildren())
+    CollectStaticColsFromPlan(child.get(), static_cols);
+}
+
+// A cross-table column-equality: left_table.left_col = right_table.right_col
+struct CrossTableEq {
+  std::string left_table, left_col, right_table, right_col;
+};
+
+// Walk a predicate tree collecting cross-table ColumnComparisonExpression nodes.
+// ctx_left_table / ctx_right_table are fallback table names from the enclosing
+// JoinPlan when the ColumnComparisonExpression itself has empty table fields.
+static void CollectCrossTableEqualitiesFromPredicate(
+    const planner::PredicateExpression* pred,
+    const std::string& ctx_left_table,
+    const std::string& ctx_right_table,
+    std::vector<CrossTableEq>& out) {
+  if (!pred) return;
+  using planner::PredicateExprType;
+  if (pred->GetType() == PredicateExprType::COMPARE_EQUAL) {
+    auto* cmp = dynamic_cast<const planner::ColumnComparisonExpression*>(pred);
+    if (cmp) {
+      std::string lt = cmp->GetLeftTable().empty()  ? ctx_left_table  : cmp->GetLeftTable();
+      std::string rt = cmp->GetRightTable().empty() ? ctx_right_table : cmp->GetRightTable();
+      std::string lc = NormalizeJoinColumnName(cmp->GetLeftColumn());
+      std::string rc = NormalizeJoinColumnName(cmp->GetRightColumn());
+      std::transform(lt.begin(), lt.end(), lt.begin(), [](unsigned char c){ return std::tolower(c); });
+      std::transform(rt.begin(), rt.end(), rt.begin(), [](unsigned char c){ return std::tolower(c); });
+      if (!lt.empty() && !rt.empty() && lt != rt && !lc.empty() && !rc.empty())
+        out.push_back({lt, lc, rt, rc});
+      return;
+    }
+  }
+  auto* bin = dynamic_cast<const planner::BinaryLogicalExpression*>(pred);
+  if (bin) {
+    CollectCrossTableEqualitiesFromPredicate(bin->GetLeft(),  ctx_left_table, ctx_right_table, out);
+    CollectCrossTableEqualitiesFromPredicate(bin->GetRight(), ctx_left_table, ctx_right_table, out);
+    return;
+  }
+  auto* unary = dynamic_cast<const planner::UnaryLogicalExpression*>(pred);
+  if (unary)
+    CollectCrossTableEqualitiesFromPredicate(unary->GetChild(), ctx_left_table, ctx_right_table, out);
+}
+
+// Returns the table name when the plan subtree is a single leaf scan, else "".
+static std::string GetLeafTableName(const planner::AbstractPlan* plan) {
+  if (!plan) return "";
+  if (plan->GetType() == planner::PlanType::SeqScan)
+    return dynamic_cast<const planner::SeqScanPlan*>(plan)->GetTableName();
+  if (plan->GetType() == planner::PlanType::IndexScan)
+    return dynamic_cast<const planner::IndexScanPlan*>(plan)->GetTableName();
+  return "";
+}
+
+// Walk the plan tree collecting all cross-table column equality pairs, using
+// JoinPlan table context as a fallback when expression table names are absent.
+static void CollectCrossTableEqualitiesFromPlan(
+    const planner::AbstractPlan* plan,
+    std::vector<CrossTableEq>& out) {
+  if (!plan) return;
+  if (plan->GetType() == planner::PlanType::Join) {
+    auto* j = dynamic_cast<const planner::JoinPlan*>(plan);
+    if (j) {
+      std::string lt = j->HasLeftChildPlan()
+                       ? GetLeafTableName(j->GetLeftChildPlan()) : j->GetTable1();
+      std::string rt = j->HasRightChildPlan()
+                       ? GetLeafTableName(j->GetRightChildPlan()) : j->GetTable2();
+      std::transform(lt.begin(), lt.end(), lt.begin(), [](unsigned char c){ return std::tolower(c); });
+      std::transform(rt.begin(), rt.end(), rt.begin(), [](unsigned char c){ return std::tolower(c); });
+
+      // Use per-pair table names when available (N-way joins store all keys in one node),
+      // falling back to the JoinPlan's own lt/rt context for legacy 2-table plans.
+      for (const auto& kp : j->GetJoinKeys()) {
+        std::string lc = NormalizeJoinColumnName(kp.left_column);
+        std::string rc = NormalizeJoinColumnName(kp.right_column);
+        std::string kp_lt = kp.left_table.empty() ? lt : kp.left_table;
+        std::string kp_rt = kp.right_table.empty() ? rt : kp.right_table;
+        std::transform(kp_lt.begin(), kp_lt.end(), kp_lt.begin(), [](unsigned char c){ return std::tolower(c); });
+        std::transform(kp_rt.begin(), kp_rt.end(), kp_rt.begin(), [](unsigned char c){ return std::tolower(c); });
+        if (!kp_lt.empty() && !kp_rt.empty() && kp_lt != kp_rt && !lc.empty() && !rc.empty()) {
+          Debug("Adding join key pair: %s.%s = %s.%s", kp_lt.c_str(), lc.c_str(), kp_rt.c_str(), rc.c_str());
+          out.push_back({kp_lt, lc, kp_rt, rc});
+        }
+      }
+      // Legacy single-pair keys (when GetJoinKeys is empty)
+      if (j->GetJoinKeys().empty()) {
+        std::string lc = NormalizeJoinColumnName(j->GetLeftColumn());
+        std::string rc = NormalizeJoinColumnName(j->GetRightColumn());
+        if (!lt.empty() && !rt.empty() && lt != rt && !lc.empty() && !rc.empty()) {
+          // Warning("Adding legacy join key pair: %s.%s = %s.%s", lt.c_str(), lc.c_str(), rt.c_str(), rc.c_str());
+          out.push_back({lt, lc, rt, rc});
+        }
+      }
+      // I just care about join keys....
+      // CollectCrossTableEqualitiesFromPredicate(j->GetPredicate(),         lt, rt, out);
+      // CollectCrossTableEqualitiesFromPredicate(j->GetWherePredicate(),    lt, rt, out);
+      // CollectCrossTableEqualitiesFromPredicate(j->GetResidualPredicate(), lt, rt, out);
+
+      if (j->HasLeftChildPlan())  CollectCrossTableEqualitiesFromPlan(j->GetLeftChildPlan(),  out);
+      if (j->HasRightChildPlan()) CollectCrossTableEqualitiesFromPlan(j->GetRightChildPlan(), out);
+    }
+  }
+  for (const auto& child : plan->GetChildren())
+    CollectCrossTableEqualitiesFromPlan(child.get(), out);
+  // Warning("Out size is %lu", out.size());
 }
 
 } // namespace
@@ -390,7 +504,6 @@ std::vector<ShardSubqueryFragment> ExecutionPipeline::DecomposeIntoShardSubqueri
       only_stitch = false;
     }
 
-
     std::vector<std::pair<std::string, std::string>> routing_inputs;
     CollectScanRoutingInputs(plan.get(), routing_inputs, true);
     std::unordered_map<std::string, std::string> routing_predicate_by_table;
@@ -405,16 +518,30 @@ std::vector<ShardSubqueryFragment> ExecutionPipeline::DecomposeIntoShardSubqueri
       }
     }
 
+    // ------------------------------------------------------------
+    // NEW: detect cross-table join keys whose value cannot be
+    // resolved statically (e.g. ib_buyer_id = u_id, where u_id's
+    // table - USERACCT - is sharded on a column we don't know the
+    // literal value of until ITEM_BID is read).
+    // ------------------------------------------------------------
+    std::vector<UnresolvedJoinDependency> unresolved_deps;
+    CollectUnresolvedCrossTableJoinKeys(plan.get(), partitioner, unresolved_deps);
+
+    // Collect cross-table equalities here so both the local fragment builder and
+    // the deferred fragment builder below can share them.
+    std::vector<CrossTableEq> all_cross_eqs;
+    CollectCrossTableEqualitiesFromPlan(plan.get(), all_cross_eqs);
+
+    // Tables that are the *source* side of an unresolved dependency
+    // (e.g. USERACCT, whose route depends on ib_buyer_id from ITEM_BID)
+    // get pulled out of normal decomposition and deferred.
+    std::set<std::string> deferred_tables;
+    for (const auto& dep : unresolved_deps) {
+      Debug("Dep is %s", dep.dependent_table.c_str());
+      deferred_tables.insert(dep.dependent_table);
+    }
+
     std::string select_clause = "SELECT *";
-    // if (!HasResidualPredicate(plan.get())) {
-    //   std::string upper_query = query;
-    //   std::transform(upper_query.begin(), upper_query.end(), upper_query.begin(), ::toupper);
-    //   size_t sel_pos = upper_query.find("SELECT ");
-    //   size_t from_pos = upper_query.find(" FROM ");
-    //   if (sel_pos != std::string::npos && from_pos != std::string::npos && sel_pos < from_pos) {
-    //     select_clause = query.substr(sel_pos, from_pos - sel_pos);
-    //   }
-    // }
 
     struct TableShardInfo {
       std::string fragment_sql;
@@ -424,11 +551,24 @@ std::vector<ShardSubqueryFragment> ExecutionPipeline::DecomposeIntoShardSubqueri
     std::unordered_map<std::string, TableShardInfo> table_shards;
     std::set<std::string> unique_non_replicated_tables;
     std::set<uint64_t> merged_target_groups;
+    // Tables whose shard routing is statically unknown (kAllShardsPartition
+    // returned but NOT because the table is replicated). These must be excluded
+    // from the local multi-table JOIN fragment just like deferred_tables.
+    std::set<std::string> unknown_routing_tables;
 
     for (const auto& scan_input : scan_inputs) {
       const std::string& table_name = scan_input.first;
       const std::string& predicate_sql = scan_input.second;
       if (table_name.empty()) {
+        continue;
+      }
+
+      // Skip tables whose routing depends on a value produced by another
+      // fragment - these are handled separately below as deferred fragments.
+      if (deferred_tables.count(table_name)) {
+        if(partitioner->is_replicated_table(table_name)) {
+          unique_non_replicated_tables.insert(table_name);
+        }
         continue;
       }
 
@@ -459,6 +599,10 @@ std::vector<ShardSubqueryFragment> ExecutionPipeline::DecomposeIntoShardSubqueri
       std::vector<uint64_t> target_groups;
       bool is_replicated = partitioner->is_replicated_table(table_name);
       if (is_replicated || shard == kAllShardsPartition) {
+        if (!is_replicated) {
+          // Shard key value is unknown at planning time; treat like deferred.
+          unknown_routing_tables.insert(table_name);
+        }
         if (!initial_target_groups.empty()) {
           target_groups = initial_target_groups;
         } else {
@@ -477,14 +621,38 @@ std::vector<ShardSubqueryFragment> ExecutionPipeline::DecomposeIntoShardSubqueri
       table_shards[table_name] = {fragment_sql, target_groups, is_replicated};
     }
 
-    if (unique_non_replicated_tables.size() <= 1 && !table_shards.empty()) {
-      // Query involves mostly replicated tables. Return the original query as a single fragment.
-      if(unique_non_replicated_tables.size() == 0) {
-        // Warning("Query with no non replicated tables is %s", query.c_str());
-        return {}; // return empty vector
+    // ------------------------------------------------------------
+    // Emit phase-1 fragments (everything not deferred), tracking the
+    // indices of fragments that produce values needed by deferred tables.
+    // ------------------------------------------------------------
+    std::unordered_map<std::string, std::vector<size_t>> table_to_fragment_indices;
+
+    if (unique_non_replicated_tables.size() <= 1 && !table_shards.empty() && deferred_tables.empty()) {
+      // Fast path: at most one non-replicated table drives routing, so forward
+      // the original query to the relevant shards and let them execute it locally
+      // (only when there are no deferred tables; otherwise fall through to the
+      // slow path so deferred fragments are emitted correctly).
+      if (unique_non_replicated_tables.size() == 0) {
+        if (deferred_tables.empty()) {
+          return {};  // pure replicated query, handle locally
+        }
+        // Only deferred non-replicated tables — no static routing key.
+        // Scatter the original query to all groups; each shard returns only its rows.
+        std::vector<uint64_t> scatter_groups;
+        if (!initial_target_groups.empty()) {
+          scatter_groups = initial_target_groups;
+        } else {
+          for (uint64_t g = 0; g < num_groups; ++g) scatter_groups.push_back(g);
+        }
+        for (auto g : scatter_groups) {
+          const std::string dedup_key = std::to_string(g) + "|" + query;
+          if (dedup.insert(dedup_key).second) {
+            fragments.push_back(ShardSubqueryFragment{g, "", query, {}, {}});
+          }
+        }
+        continue;  // full query forwarded; skip deferred-fragment loop
       }
       if (merged_target_groups.empty()) {
-        // Only replicated tables exist
         if (!initial_target_groups.empty()) {
           merged_target_groups.insert(initial_target_groups.begin(), initial_target_groups.end());
         } else {
@@ -496,19 +664,214 @@ std::vector<ShardSubqueryFragment> ExecutionPipeline::DecomposeIntoShardSubqueri
         if (!dedup.insert(dedup_key).second) {
           continue;
         }
-        fragments.push_back(ShardSubqueryFragment{target_group, "", query});
+        fragments.push_back(ShardSubqueryFragment{target_group, "", query, {}, {}});
       }
+      continue;  // full query forwarded; skip deferred-fragment loop
     } else {
-      // Multiple non-replicated tables: default decompose mode
-      for (const auto& [table_name, info] : table_shards) {
-        for (const auto& target_group : info.target_groups) {
-          const std::string dedup_key = std::to_string(target_group) + "|" + info.fragment_sql;
-          if (!dedup.insert(dedup_key).second) {
+      // When all non-deferred non-replicated tables share a single target group,
+      // collapse them into one multi-table JOIN fragment instead of per-table
+      // point queries so the shard can execute the join natively.
+      if (merged_target_groups.size() == 1) {
+        // Tables excluded from the local fragment: deferred (routing depends on
+        // another fragment's result) + unknown routing (kAllShardsPartition,
+        // non-replicated — shard key value not statically known).
+        std::set<std::string> all_excluded_tables = deferred_tables;
+        all_excluded_tables.insert(unknown_routing_tables.begin(), unknown_routing_tables.end());
+
+        // FROM: all non-excluded tables in scan order, deduplicated.
+        std::vector<std::string> from_tables;
+        std::unordered_set<std::string> from_seen;
+        for (const auto& scan_input : scan_inputs) {
+          const std::string& tn = scan_input.first;
+          if (tn.empty() || all_excluded_tables.count(tn)) continue;
+          if (from_seen.insert(tn).second) from_tables.push_back(tn);
+        }
+        const std::unordered_set<std::string> from_tables_set(from_tables.begin(), from_tables.end());
+
+        // WHERE: per-table predicates (one entry per table, deduplicated).
+        std::vector<std::string> where_clauses;
+        std::unordered_set<std::string> table_pred_seen;
+        for (const auto& scan_input : scan_inputs) {
+          const std::string& tn = scan_input.first;
+          const std::string& pred = scan_input.second;
+          if (tn.empty() || all_excluded_tables.count(tn) || pred.empty()) continue;
+          if (table_pred_seen.insert(tn).second) {
+            Debug("Pred is %s", pred.c_str());
+            where_clauses.push_back(pred);
+          }
+        }
+
+        // Append cross-table join conditions using a positive filter: only add
+        // a condition when BOTH table names are explicitly known and local.
+        // This safely excludes conditions like "ib_buyer_id = u_id" even when
+        // the CrossTableEq has empty table names due to nested-join attribution.
+        std::unordered_set<std::string> cross_seen;
+        for (const auto& eq : all_cross_eqs) {
+          if (eq.left_table.empty() || eq.right_table.empty()) continue;
+          if (!from_tables_set.count(eq.left_table) || !from_tables_set.count(eq.right_table)) {
             continue;
           }
-          fragments.push_back(ShardSubqueryFragment{target_group, table_name, info.fragment_sql});
+          const std::string cond = eq.left_col + " = " + eq.right_col;
+          if (cross_seen.insert(cond).second) {
+            Debug("where clause is %s", cond.c_str());
+            where_clauses.push_back(cond);
+          }
+        }
+
+        if (!from_tables.empty()) {
+          std::string from_str;
+          for (size_t k = 0; k < from_tables.size(); ++k) {
+            if (k > 0) from_str += ", ";
+            from_str += from_tables[k];
+          }
+          std::string multi_sql = select_clause + " FROM " + from_str;
+          if (!where_clauses.empty()) {
+            multi_sql += " WHERE ";
+            for (size_t k = 0; k < where_clauses.size(); ++k) {
+              if (k > 0) multi_sql += " AND ";
+              multi_sql += where_clauses[k];
+            }
+          }
+
+          const uint64_t tg = *merged_target_groups.begin();
+          const std::string dk = std::to_string(tg) + "|" + multi_sql;
+          if (dedup.insert(dk).second) {
+            const size_t frag_idx = fragments.size();
+            ShardSubqueryFragment frag;
+            frag.target_group = tg;
+            frag.table_name = from_tables[0];
+            frag.sql = multi_sql;
+            fragments.push_back(std::move(frag));
+            // Register all covered tables so deferred fragments can find their source.
+            for (const auto& tn : from_tables) {
+              table_to_fragment_indices[tn].push_back(frag_idx);
+            }
+          }
+        }
+      } else {
+        // Non-deferred tables span multiple groups: emit per-table fragments.
+        for (const auto& [table_name, info] : table_shards) {
+          for (const auto& target_group : info.target_groups) {
+            const std::string dedup_key = std::to_string(target_group) + "|" + info.fragment_sql;
+            if (!dedup.insert(dedup_key).second) {
+              continue;
+            }
+            fragments.push_back(ShardSubqueryFragment{target_group, table_name, info.fragment_sql, {}, {}});
+            table_to_fragment_indices[table_name].push_back(fragments.size() - 1);
+          }
         }
       }
+    }
+
+    // ------------------------------------------------------------
+    // Emit deferred (phase-2) fragments.
+    // Group all unresolved deps by dependent_table and also pull in any
+    // additional cross-table join conditions from all_cross_eqs so that
+    // the fragment predicate covers ALL join columns, not just the shard key.
+    // ------------------------------------------------------------
+    struct DeferredBuildInfo {
+      std::vector<size_t> depends_on;          // source fragment indices (deduped)
+      std::vector<std::string> dep_cols;        // destination columns in deferred table
+      std::vector<std::string> src_cols;        // source columns to extract values from
+      std::vector<std::string> src_tables;      // source table for each src_col
+      std::string primary_dep_col;              // shard-key col (routing fallback)
+      bool has_src = false;
+    };
+    std::unordered_map<std::string, DeferredBuildInfo> deferred_build;
+
+    // Seed from unresolved_deps (the shard-key conditions that triggered deferral).
+    for (const auto& udep : unresolved_deps) {
+      auto& binfo = deferred_build[udep.dependent_table];
+      if (binfo.primary_dep_col.empty()) {
+        binfo.primary_dep_col = udep.dependent_predicate_column;
+      }
+      auto src_it = table_to_fragment_indices.find(udep.source_table);
+      if (src_it != table_to_fragment_indices.end() && !src_it->second.empty()) {
+        binfo.has_src = true;
+        for (size_t idx : src_it->second) {
+          if (std::find(binfo.depends_on.begin(), binfo.depends_on.end(), idx) == binfo.depends_on.end())
+            binfo.depends_on.push_back(idx);
+        }
+      }
+      // Add condition if the destination column isn't already recorded.
+      bool already = false;
+      for (const auto& dc : binfo.dep_cols) {
+        if (dc == udep.dependent_predicate_column) { already = true; break; }
+      }
+      if (!already) {
+        binfo.dep_cols.push_back(udep.dependent_predicate_column);
+        binfo.src_cols.push_back(udep.source_column);
+        binfo.src_tables.push_back(udep.source_table);
+      }
+    }
+
+    // Augment each deferred table with any additional join conditions from all_cross_eqs
+    // (e.g. i_id = ui_i_id when i_id is not the shard key but is still a join predicate).
+    for (const auto& eq : all_cross_eqs) {
+      if (eq.left_table.empty() || eq.right_table.empty()) continue;
+      std::string dep_table, dep_col, src_table, src_col;
+      if (deferred_tables.count(eq.left_table) && !deferred_tables.count(eq.right_table)) {
+        dep_table = eq.left_table; dep_col = eq.left_col;
+        src_table = eq.right_table; src_col = eq.right_col;
+      } else if (deferred_tables.count(eq.right_table) && !deferred_tables.count(eq.left_table)) {
+        dep_table = eq.right_table; dep_col = eq.right_col;
+        src_table = eq.left_table; src_col = eq.left_col;
+      } else {
+        continue;
+      }
+      auto binfo_it = deferred_build.find(dep_table);
+      if (binfo_it == deferred_build.end()) continue;
+      auto src_it = table_to_fragment_indices.find(src_table);
+      if (src_it == table_to_fragment_indices.end() || src_it->second.empty()) continue;
+      auto& binfo = binfo_it->second;
+      bool already = false;
+      for (const auto& dc : binfo.dep_cols) {
+        if (dc == dep_col) { already = true; break; }
+      }
+      if (already) continue;
+      binfo.dep_cols.push_back(dep_col);
+      binfo.src_cols.push_back(src_col);
+      binfo.src_tables.push_back(src_table);
+      for (size_t idx : src_it->second) {
+        if (std::find(binfo.depends_on.begin(), binfo.depends_on.end(), idx) == binfo.depends_on.end())
+          binfo.depends_on.push_back(idx);
+      }
+    }
+
+    // Emit one fragment per deferred table.
+    for (auto& [dep_table, binfo] : deferred_build) {
+      if (!binfo.has_src) {
+        // No source fragment: fall back to scatter-to-all-groups.
+        std::vector<uint64_t> all_groups;
+        if (!initial_target_groups.empty()) {
+          all_groups = initial_target_groups;
+        } else {
+          for (uint64_t g = 0; g < num_groups; ++g) all_groups.push_back(g);
+        }
+        for (auto g : all_groups) {
+          std::string fragment_sql = select_clause + " FROM " + dep_table;
+          fragments.push_back(ShardSubqueryFragment{g, dep_table, fragment_sql, {}, {}});
+        }
+        continue;
+      }
+
+      // Build template SQL with ALL join conditions as placeholders.
+      std::string template_sql = select_clause + " FROM " + dep_table + " WHERE ";
+      for (size_t k = 0; k < binfo.dep_cols.size(); ++k) {
+        if (k > 0) template_sql += " AND ";
+        template_sql += binfo.dep_cols[k] + " = '{}'";
+      }
+
+      ShardSubqueryFragment frag;
+      frag.target_group = local_group;  // placeholder; resolved post-substitution
+      frag.table_name = dep_table;
+      frag.sql = template_sql;
+      frag.depends_on = binfo.depends_on;
+      frag.dependency_columns = binfo.src_cols;
+      frag.dependency_source_tables = binfo.src_tables;
+      frag.dependent_predicate_column = binfo.primary_dep_col;
+      frag.dependent_predicate_columns = binfo.dep_cols;
+      fragments.push_back(std::move(frag));
     }
   }
 
@@ -684,6 +1047,9 @@ void ExecutionPipeline::InferRequiredGroupsFromPlan(
       continue;
     }
 
+    // Replicated tables are available on every shard; don't force all groups.
+    if (partitioner->is_replicated_table(table_name)) continue;
+
     std::string routing_query = "SELECT * FROM " + table_name;
     if (!predicate_sql.empty()) {
       routing_query += " WHERE " + predicate_sql;
@@ -707,6 +1073,53 @@ void ExecutionPipeline::InferRequiredGroupsFromPlan(
     required_groups.insert(shard % num_groups);
   }
 }
+
+void ExecutionPipeline::CollectUnresolvedCrossTableJoinKeys(
+    const planner::AbstractPlan* plan,
+    Partitioner* partitioner,
+    std::vector<UnresolvedJoinDependency>& out) {
+  if (!plan || !partitioner) return;
+
+  // Step 1: collect columns that have static literal equality constraints.
+  std::unordered_set<std::string> static_cols;  // "lowercase_table.lowercase_col"
+  CollectStaticColsFromPlan(plan, static_cols);
+
+  // Step 2: collect cross-table column-equality pairs from join predicates.
+  std::vector<CrossTableEq> equalities;
+  CollectCrossTableEqualitiesFromPlan(plan, equalities);
+
+  std::unordered_set<std::string> emitted;
+  Debug("starting join dependency scan equality size is %lu", equalities.size());
+  for (const auto& eq : equalities) {
+    // Try both orientations: each side may be the "dependent" (shard-key) side.
+    Debug("Equality for %s.%s = %s.%s", eq.left_table.c_str(), eq.left_col.c_str(), eq.right_table.c_str(), eq.right_col.c_str());
+    for (int dep_side = 0; dep_side < 2; ++dep_side) {
+      const std::string& dep_table = (dep_side == 0) ? eq.left_table  : eq.right_table;
+      const std::string& dep_col   = (dep_side == 0) ? eq.left_col    : eq.right_col;
+      const std::string& src_table = (dep_side == 0) ? eq.right_table : eq.left_table;
+      const std::string& src_col   = (dep_side == 0) ? eq.right_col   : eq.left_col;
+      Debug("Source col is %s, dep col is %s conds are %d %d %d", src_col.c_str(), dep_col.c_str(), static_cols.count(src_table + "." + src_col), partitioner->is_replicated_table(dep_table), !partitioner->IsShardKeyColumn(dep_table, dep_col));
+      if (partitioner->is_replicated_table(dep_table)) continue;
+      // If the source table is replicated it is available on every shard,
+      // so the dependent table's routing is not blocked on it.
+      if (partitioner->is_replicated_table(src_table)) continue;
+
+      // Only emit a dependency when dep_col is actually the shard key for
+      // dep_table. Without this guard every join equality generates deps in
+      // both directions, causing all tables to land in deferred_tables.
+      if (!partitioner->IsShardKeyColumn(dep_table, dep_col)) continue;
+
+      // Is the source column already known from a literal predicate on its table?
+      if (static_cols.count(src_table + "." + src_col)) continue;
+      Debug("Found dep: %s.%s -> %s.%s", src_table.c_str(), src_col.c_str(), dep_table.c_str(), dep_col.c_str());
+      std::string dep_key = src_table + "." + src_col + "->" + dep_table + "." + dep_col;
+      if (!emitted.insert(dep_key).second) continue;
+
+      out.push_back(UnresolvedJoinDependency{src_table, src_col, dep_table, dep_col});
+    }
+  }
+}
+
 // order is query, timestamp, timestamp_ID (client_id), committed, undo_delete, txn_digest, force_mat
 executor::ExecutionResult ExecutionPipeline::ExecuteQuery(const std::string& query, uint64_t timestamp, uint32_t client_id,
                                      bool committed, bool undo_delete, const std::string &txn_digest, bool force_mat, bool print_results,

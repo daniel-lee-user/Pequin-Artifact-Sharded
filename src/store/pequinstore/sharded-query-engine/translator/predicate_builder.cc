@@ -337,6 +337,8 @@ void StatementTranslator::DecomposeJoinPredicate(
         };
         int ls = side(cc->GetLeftTable(), cc->GetLeftColumn());
         JoinKeyPair kp;
+        kp.left_table = left_table;
+        kp.right_table = right_table;
         if (ls == 0) {
           kp.left_column = cc->GetLeftColumn();
           kp.right_column = cc->GetRightColumn();

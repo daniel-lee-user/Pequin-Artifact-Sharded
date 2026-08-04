@@ -15,6 +15,7 @@
 #include <cctype>
 #include <chrono>
 #include <iostream>
+#include <numeric>
 #include <thread>
 #include <unordered_map>
 #include <set>
@@ -346,12 +347,12 @@ void ShardedTableStore::SetRoutingContext(Partitioner *partitioner,
       num_groups);
 }
 
-std::vector<std::tuple<uint64_t, std::string, std::string>> ShardedTableStore::DecomposeIntoShardSubqueries(
+std::vector<PequinShardSubqueryFragment> ShardedTableStore::DecomposeIntoShardSubqueries(
     const std::string &query_statement,
     uint64_t local_group,
     bool &only_stitch,
     const std::vector<uint64_t> &initial_target_groups) {
-  std::vector<std::tuple<uint64_t, std::string, std::string>> out;
+  std::vector<PequinShardSubqueryFragment> out;
   if (!pipeline_) {
     return out;
   }
@@ -367,7 +368,19 @@ std::vector<std::tuple<uint64_t, std::string, std::string>> ShardedTableStore::D
   // Debug("Fragments size is %lu", fragments.size());
   for (const auto &fragment : fragments) {
     // Debug("Query %s added to shard subquery fragment for group %lu", fragment.sql.c_str(), fragment.target_group);
-    out.emplace_back(fragment.target_group, fragment.table_name, fragment.sql);
+    Debug("[Sharded Parse Debug] Decomposed fragment for group %lu sql=\"%s\"",
+            fragment.target_group,
+            TruncateQueryForLog(fragment.sql).c_str());
+    PequinShardSubqueryFragment f;
+    f.target_group = fragment.target_group;
+    f.table_name = fragment.table_name;
+    f.sql = fragment.sql;
+    f.dependency_source_tables = fragment.dependency_source_tables;
+    f.depends_on = fragment.depends_on;
+    f.dependency_columns = fragment.dependency_columns;
+    f.dependent_predicate_column = fragment.dependent_predicate_column;
+    f.dependent_predicate_columns = fragment.dependent_predicate_columns;
+    out.emplace_back(f);
   }
   // if (has_in_predicate) {
   //   Debug("[Sharded Parse Debug] IN predicate decompose produced %zu fragment(s)", out.size());
@@ -1246,7 +1259,7 @@ void ShardedTableStore::PurgeTableWrite(const std::string &table_name, const Tab
     } catch (const std::exception& e) {
       // Purge failures are non-fatal — the version may have already been purged
       // or committed by the time we try. Log and continue.
-      Debug("Purge exception (non-fatal): %s", e.what());
+      Warning("Purge exception (non-fatal): %s", e.what());
     }
   }
 
@@ -1408,20 +1421,20 @@ std::string ShardedTableStore::ExecReadQueryOnMaterializedSnapshot(const std::st
 bool ShardedTableStore::MergeJoinPayloads(
     const std::string &original_query,
     const std::unordered_map<std::string, std::vector<std::string>> &table_payloads,
-    std::string &merged_result) {
+    std::string &merged_result,
+    uint64_t local_group,
+    const PointQueryJoinAlignment *aligned) {
 
-  // Parse the query
+  // Parse the query for SELECT list and join conditions.
   sharddb::parser::SQLParserAdapter parser;
   auto parsed_query = parser.Parse(original_query);
   if (!parsed_query || !parsed_query->isValid() || parsed_query->getStatements().empty()) {
       return false;
   }
-  
   const hsql::SQLStatement* stmt = parsed_query->getStatement(0);
   if (stmt->type() != hsql::kStmtSelect) {
       return false;
   }
-  
   const hsql::SelectStatement* select_stmt = static_cast<const hsql::SelectStatement*>(stmt);
   std::vector<std::string> requested_cols;
   bool is_star = false;
@@ -1434,57 +1447,147 @@ bool ShardedTableStore::MergeJoinPayloads(
       }
   }
 
+  // Join equality pairs from the query (unqualified lowercase), e.g. ("ui_i_id","i_id").
+  const auto join_pairs = ExtractJoinEqualityPairs(original_query, local_group);
+
+  // combined_rows[i] = list of (payload_idx, row_idx) pairs forming one output row.
+  // Shared by the positional (aligned) path and the nested-loop (slow) path.
+  using CombinedRow = std::vector<std::pair<int, int>>;
+  std::vector<CombinedRow> combined_rows;
+  bool combined_ready = false;
+
   std::vector<SQLResult> parsed_payloads;
-  for (const auto& payload_pair : table_payloads) {
-      for (const std::string &payload : payload_pair.second) {
-          if (payload.empty()) continue;
-          SQLResult parsed;
-          if (parsed.ParseFromString(payload)) {
-              parsed_payloads.push_back(parsed);
+
+  if (aligned != nullptr && aligned->valid) {
+      // Positional join: payload 0 holds the driving rows; payload 1 holds the
+      // concatenation of the per-row point-query results.  Each driving row r is
+      // paired only with the deferred rows produced by *its* point query, so the
+      // join is O(result size) rather than a nested-loop cross product.
+      SQLResult driving;
+      if (!driving.ParseFromString(aligned->driving_payload)) {
+          return false;  // unparseable driving payload → fall back to re-execute
+      }
+      parsed_payloads.push_back(driving);      // index 0: driving table
+      parsed_payloads.emplace_back();          // index 1: concatenated deferred results
+
+      SQLResult deferred_concat;
+      bool deferred_schema_set = false;
+      const size_t nrows = std::min<size_t>(
+          static_cast<size_t>(driving.rows_size()), aligned->deferred_payloads_by_row.size());
+      for (size_t r = 0; r < nrows; ++r) {
+          for (const std::string &dp : aligned->deferred_payloads_by_row[r]) {
+              if (dp.empty()) continue;
+              SQLResult parsed;
+              if (!parsed.ParseFromString(dp)) continue;
+              if (!deferred_schema_set) {
+                  for (int c = 0; c < parsed.column_names_size(); ++c)
+                      deferred_concat.add_column_names(parsed.column_names(c));
+                  deferred_schema_set = true;
+              }
+              for (int dr = 0; dr < parsed.rows_size(); ++dr) {
+                  const int concat_idx = deferred_concat.rows_size();
+                  *deferred_concat.add_rows() = parsed.rows(dr);
+                  combined_rows.push_back({{0, static_cast<int>(r)}, {1, concat_idx}});
+              }
+          }
+      }
+      parsed_payloads[1] = std::move(deferred_concat);
+      combined_ready = true;
+      Debug("MergeJoinPayloads positional join: driving_rows=%d deferred_rows=%d output_rows=%zu",
+             parsed_payloads[0].rows_size(), parsed_payloads[1].rows_size(), combined_rows.size());
+  }
+
+  if (!combined_ready) {
+      // Parse all non-empty payloads.
+      for (const auto& payload_pair : table_payloads) {
+          for (const std::string &payload : payload_pair.second) {
+              if (payload.empty()) continue;
+              SQLResult parsed;
+              if (parsed.ParseFromString(payload)) {
+                  parsed_payloads.push_back(parsed);
+              }
           }
       }
   }
-
   if (parsed_payloads.empty()) return false;
 
+  // Debug: print each payload before merging.
+  if(false) {
+    Notice("MergeJoinPayloads: %zu table(s), %zu parsed payload(s)", table_payloads.size(), parsed_payloads.size());
+    {
+      size_t pidx = 0;
+      for (const auto& payload_pair : table_payloads) {
+          for (const std::string &payload : payload_pair.second) {
+              if (payload.empty()) continue;
+              SQLResult dbg;
+              if (!dbg.ParseFromString(payload)) { ++pidx; continue; }
+              std::string cols;
+              for (int c = 0; c < dbg.column_names_size(); ++c) {
+                  if (c > 0) cols += ", ";
+                  cols += dbg.column_names(c);
+              }
+              Notice("  payload[%zu] table='%s' cols=[%s] rows=%d",
+                    pidx, payload_pair.first.c_str(), cols.c_str(), dbg.rows_size());
+              for (int r = 0; r < dbg.rows_size(); ++r) {
+                  std::string row_str;
+                  for (int c = 0; c < dbg.rows(r).fields_size(); ++c) {
+                      if (c > 0) row_str += ", ";
+                      if (c < dbg.column_names_size()) { row_str += dbg.column_names(c); row_str += "="; }
+                      row_str += dbg.rows(r).fields(c).data();
+                  }
+                  Notice("    row[%d]: {%s}", r, row_str.c_str());
+              }
+              ++pidx;
+          }
+      }
+    }
+  }
+
+
+  // Helper: find column index in a payload by unqualified lowercase name.
+  auto find_col_idx = [](const SQLResult& payload, const std::string& unqual_lower) -> int {
+      for (int i = 0; i < payload.column_names_size(); ++i) {
+          std::string cn = payload.column_names(i);
+          std::transform(cn.begin(), cn.end(), cn.begin(), [](unsigned char c){ return std::tolower(c); });
+          size_t dot = cn.rfind('.');
+          if (dot != std::string::npos) cn = cn.substr(dot + 1);
+          if (cn == unqual_lower) return i;
+      }
+      return -1;
+  };
+
+  // Determine whether sizes are compatible with row-position alignment:
+  // every payload must have exactly 1, max_rows, or 0 rows.
   size_t max_rows = 0;
-  for (const auto& parsed : parsed_payloads) {
-      if (static_cast<size_t>(parsed.rows_size()) > max_rows) {
-          max_rows = parsed.rows_size();
-      }
-  }
-  // Validate row alignment assumptions.
-  for (const auto& parsed : parsed_payloads) {
-      size_t rows = static_cast<size_t>(parsed.rows_size());
+  for (const auto& p : parsed_payloads)
+      if (static_cast<size_t>(p.rows_size()) > max_rows) max_rows = p.rows_size();
 
-      if(!(rows == 1 || rows == max_rows || rows == 0)) {
-        return false;
-      }
+  bool sizes_compatible = true;
+  for (const auto& p : parsed_payloads) {
+      size_t r = static_cast<size_t>(p.rows_size());
+      if (!(r == 0 || r == 1 || r == max_rows)) { sizes_compatible = false; break; }
   }
 
+  // Build the output column schema (shared by both paths).
   SQLResult final_result;
-  std::vector<std::pair<int, int>> projected_indices;
-  
+  std::vector<std::pair<int, int>> projected_indices;  // (payload_idx, col_idx)
+
   if (is_star) {
       for (size_t p = 0; p < parsed_payloads.size(); ++p) {
-          const auto& parsed = parsed_payloads[p];
-          for (int c = 0; c < parsed.column_names_size(); ++c) {
+          for (int c = 0; c < parsed_payloads[p].column_names_size(); ++c) {
               projected_indices.push_back({static_cast<int>(p), c});
-              final_result.add_column_names(parsed.column_names(c));
+              final_result.add_column_names(parsed_payloads[p].column_names(c));
           }
       }
   } else {
       for (const auto& req : requested_cols) {
           bool found = false;
           for (size_t p = 0; p < parsed_payloads.size() && !found; ++p) {
-              const auto& parsed = parsed_payloads[p];
-              for (int c = 0; c < parsed.column_names_size(); ++c) {
-                  std::string col_name = parsed.column_names(c);
+              for (int c = 0; c < parsed_payloads[p].column_names_size(); ++c) {
+                  std::string col_name = parsed_payloads[p].column_names(c);
                   std::string base_name = col_name;
                   size_t dot_pos = base_name.find('.');
-                  if (dot_pos != std::string::npos) {
-                      base_name = base_name.substr(dot_pos + 1);
-                  }
+                  if (dot_pos != std::string::npos) base_name = base_name.substr(dot_pos + 1);
                   if (req == base_name || req == col_name) {
                       projected_indices.push_back({static_cast<int>(p), c});
                       final_result.add_column_names(col_name);
@@ -1496,15 +1599,167 @@ bool ShardedTableStore::MergeJoinPayloads(
       }
   }
 
-  for (size_t r = 0; r < max_rows; ++r) {
-      Row* new_row = final_result.add_rows();
-      for (const auto& loc : projected_indices) {
-          const auto& parsed = parsed_payloads[loc.first];
-          if (r < static_cast<size_t>(parsed.rows_size())) {
-              new_row->add_fields()->set_data(parsed.rows(r).fields(loc.second).data());
-          } else {
-              Panic("Row out of range %lu for size %lu", r, parsed.rows_size());
+  if (!combined_ready && sizes_compatible) {
+      // Fast path: row-position alignment (all payloads have 1 or max_rows rows).
+      for (size_t r = 0; r < max_rows; ++r) {
+          Row* new_row = final_result.add_rows();
+          for (const auto& loc : projected_indices) {
+              const auto& p = parsed_payloads[loc.first];
+              size_t row_idx = (static_cast<size_t>(p.rows_size()) == 1) ? 0 : r;
+              new_row->add_fields()->set_data(p.rows(static_cast<int>(row_idx)).fields(loc.second).data());
           }
+      }
+  } else {
+      // combined_rows may already be populated by the positional (aligned) path.
+      // Otherwise, build them with a nested-loop join driven by the cross-table
+      // equality conditions extracted from the original query.
+      //
+      // Strategy: maintain a running set of "combined rows", each represented as
+      // a vector of (payload_idx, row_idx) pairs.  Start from payload 0 and
+      // incrementally join in each subsequent payload.
+
+      // join_conds[p] = list of conditions that link some earlier payload to payload p.
+      struct JoinCond {
+          int src_payload;  // earlier payload index
+          int src_col;      // column index within that payload
+          int dst_col;      // column index within the current payload p
+      };
+
+    if (!combined_ready) {
+      // Seed from payload 0.
+      for (int r = 0; r < parsed_payloads[0].rows_size(); ++r) {
+          combined_rows.push_back({{0, r}});
+      }
+
+      for (size_t p = 1; p < parsed_payloads.size(); ++p) {
+          // Find conditions that connect any payload 0..p-1 to payload p.
+          std::vector<JoinCond> conds;
+          for (const auto& jp : join_pairs) {
+              const std::string lc = jp.first;
+              const std::string rc = jp.second;
+              int dst_rc = find_col_idx(parsed_payloads[p], rc);
+              int dst_lc = find_col_idx(parsed_payloads[p], lc);
+              for (int pp = 0; pp < static_cast<int>(p); ++pp) {
+                  if (dst_rc >= 0) {
+                      int src = find_col_idx(parsed_payloads[pp], lc);
+                      if (src >= 0) { conds.push_back({pp, src, dst_rc}); break; }
+                  }
+                  if (dst_lc >= 0) {
+                      int src = find_col_idx(parsed_payloads[pp], rc);
+                      if (src >= 0) { conds.push_back({pp, src, dst_lc}); break; }
+                  }
+              }
+          }
+
+          std::vector<CombinedRow> expanded;
+          for (const auto& cr : combined_rows) {
+              for (int r = 0; r < parsed_payloads[p].rows_size(); ++r) {
+                  bool match = true;
+                  for (const auto& cond : conds) {
+                      // Locate the source row index for cond.src_payload within cr.
+                      int src_row = -1;
+                      for (const auto& part : cr) {
+                          if (part.first == cond.src_payload) { src_row = part.second; break; }
+                      }
+                      if (src_row < 0) { match = false; break; }
+                      const std::string& sv = parsed_payloads[cond.src_payload].rows(src_row).fields(cond.src_col).data();
+                      const std::string& dv = parsed_payloads[p].rows(r).fields(cond.dst_col).data();
+                      if (sv != dv) { match = false; break; }
+                  }
+                  if (match) {
+                      CombinedRow new_cr = cr;
+                      new_cr.push_back({static_cast<int>(p), r});
+                      expanded.push_back(std::move(new_cr));
+                  }
+              }
+          }
+          combined_rows = std::move(expanded);
+      }
+
+      Notice("MergeJoinPayloads NL-join produced %zu result rows", combined_rows.size());
+    }
+
+      // Emit one output row per combined row (shared by aligned + nested paths).
+      for (const auto& cr : combined_rows) {
+          Row* new_row = final_result.add_rows();
+          for (const auto& loc : projected_indices) {
+              // Find the row index for this payload within the combined row.
+              int row_idx = -1;
+              for (const auto& part : cr) {
+                  if (part.first == loc.first) { row_idx = part.second; break; }
+              }
+              if (row_idx >= 0) {
+                  new_row->add_fields()->set_data(
+                      parsed_payloads[loc.first].rows(row_idx).fields(loc.second).data());
+              } else {
+                  new_row->add_fields()->set_data("");
+              }
+          }
+      }
+  }
+
+  // Apply ORDER BY from the original query.
+  if (select_stmt->order && !select_stmt->order->empty()) {
+      struct SortKey { int col_idx; bool asc; };
+      std::vector<SortKey> sort_keys;
+
+      for (const hsql::OrderDescription* od : *select_stmt->order) {
+          if (!od->expr || od->expr->type != hsql::kExprColumnRef || !od->expr->name) continue;
+          const std::string req_col = od->expr->name;
+          int col_idx = -1;
+          for (int c = 0; c < final_result.column_names_size(); ++c) {
+              std::string cn = final_result.column_names(c);
+              size_t dot = cn.rfind('.');
+              if (dot != std::string::npos) cn = cn.substr(dot + 1);
+              if (cn == req_col) { col_idx = c; break; }
+          }
+          if (col_idx >= 0) sort_keys.push_back({col_idx, od->type == hsql::kOrderAsc});
+      }
+
+      if (!sort_keys.empty()) {
+          const int nrows = final_result.rows_size();
+          std::vector<int> order(nrows);
+          std::iota(order.begin(), order.end(), 0);
+
+          // Compare two field values: numeric if both parse as doubles, else lexicographic.
+          auto cmp_field = [](const std::string& a, const std::string& b) -> int {
+              char* ea; char* eb;
+              double da = std::strtod(a.c_str(), &ea);
+              double db = std::strtod(b.c_str(), &eb);
+              if (*ea == '\0' && *eb == '\0') {
+                  if (da < db) return -1;
+                  if (da > db) return  1;
+                  return 0;
+              }
+              return a.compare(b);
+          };
+
+          std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
+              for (const auto& sk : sort_keys) {
+                  const std::string& va = final_result.rows(a).fields(sk.col_idx).data();
+                  const std::string& vb = final_result.rows(b).fields(sk.col_idx).data();
+                  int cmp = cmp_field(va, vb);
+                  if (cmp != 0) return sk.asc ? (cmp < 0) : (cmp > 0);
+              }
+              return false;
+          });
+
+          // Rebuild rows in sorted order.
+          SQLResult sorted;
+          for (int c = 0; c < final_result.column_names_size(); ++c)
+              sorted.add_column_names(final_result.column_names(c));
+          for (int i : order) *sorted.add_rows() = final_result.rows(i);
+          final_result = std::move(sorted);
+      }
+  }
+
+  // Apply LIMIT from the original query.
+  if (select_stmt->limit && select_stmt->limit->limit &&
+      select_stmt->limit->limit->type == hsql::kExprLiteralInt) {
+      const int64_t lim = select_stmt->limit->limit->ival;
+      if (lim >= 0 && final_result.rows_size() > static_cast<int>(lim)) {
+          while (final_result.rows_size() > static_cast<int>(lim))
+              final_result.mutable_rows()->RemoveLast();
       }
   }
 

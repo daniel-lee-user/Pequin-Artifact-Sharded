@@ -134,14 +134,16 @@ ExecutionResult SeqScanExecutor::Execute(const QueryContext& context) {
     size_t num_prepared_iters = 0;
 
     table->ForEachKeyVersions(version_id, [&](const std::string& key, std::shared_ptr<const storage::Row> row, bool is_first) -> bool {
-      if (row->IsForceMaterialized()) return false;
-      const Timestamp& row_time = row->GetVersionTimestamp();
-
-      // Per-key state (reset on first version of each key)
+      // Per-key state (reset on first version of each key). Must run before any
+      // early return below, or a key whose first version is skipped inherits the
+      // previous key's state.
       if (is_first) {
         found_committed = false;
         num_prepared_iters = 0;
       }
+
+      if (row->IsForceMaterialized()) return false;
+      const Timestamp& row_time = row->GetVersionTimestamp();
 
       if (row->IsCommitted()) {
         found_committed = true;

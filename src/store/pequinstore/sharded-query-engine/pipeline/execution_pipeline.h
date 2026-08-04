@@ -37,7 +37,33 @@ struct ShardSubqueryFragment {
   uint64_t target_group = 0;
   std::string table_name;
   std::string sql;
+  // NEW: if non-empty, this fragment cannot be routed/executed until the
+  // listed dependency fragments (by index into the returned vector) complete.
+  // 'sql' for a dependent fragment is a template containing "{value}"
+  // placeholders to be substituted with values from dependency results.
+  std::vector<size_t> depends_on;
+  // Column name(s) from the dependency fragment's result needed to fill
+  // the template, in order.
+  std::vector<std::string> dependency_columns;
+  // Source table(s) for each entry in dependency_columns (parallel vector).
+  // Used to build "table.col" qualified candidates when searching the payload,
+  // because multi-table join results store qualified column names.
+  std::vector<std::string> dependency_source_tables;
+  // Primary shard-key column in the dependent table (routing, single-column compat).
+  std::string dependent_predicate_column;
+  // All destination columns in the dependent table that have join conditions,
+  // parallel to dependency_columns / dependency_source_tables.
+  // When non-empty, DispatchDeferredQueries builds WHERE col_i IN (...) for each entry.
+  std::vector<std::string> dependent_predicate_columns;
 };
+
+struct UnresolvedJoinDependency {
+  std::string source_table;             // e.g. "item_bid"
+  std::string source_column;            // e.g. "ib_buyer_id"
+  std::string dependent_table;          // e.g. "useracct"
+  std::string dependent_predicate_column; // e.g. "u_id"
+};
+
 
 class ExecutionPipeline {
  public:
@@ -119,6 +145,15 @@ class ExecutionPipeline {
     std::vector<std::pair<std::string, std::string>> ExtractJoinEqualityPairs(
       const std::string& query,
       uint64_t local_group = 0);
+
+  // Walks the plan's join predicates looking for column-comparison expressions
+  // where: (a) both sides reference different tables, (b) the dependent table's
+  // shard key is the predicate column, and (c) the source column's value isn't
+  // statically known (i.e., not a literal-equality on that table elsewhere).
+  void CollectUnresolvedCrossTableJoinKeys(
+      const planner::AbstractPlan* plan,
+      Partitioner* partitioner,
+      std::vector<UnresolvedJoinDependency>& out);
 
  private:
   catalog::Catalog* catalog_;
