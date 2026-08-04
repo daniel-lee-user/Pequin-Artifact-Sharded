@@ -53,6 +53,21 @@
 
 #include "store/common/query_result/query_result_proto_builder.h"
 
+namespace {
+    
+std::string VectorToString(const std::vector<std::string>& vec) {
+  std::string result = "[";
+  for (size_t i = 0; i < vec.size(); ++i) {
+    result += vec[i];
+    if (i + 1 < vec.size()) result += ", ";
+  }
+  result += "]";
+  return result;
+}
+
+}
+
+
 namespace pequinstore {
 
 /////////////////////////// EXECUTION ////////////////////////////
@@ -255,8 +270,24 @@ std::string Server::ExecQuery(QueryReadSetMgr &queryReadSetMgr, QueryMetaData *q
     //     //queryReadSetMgr. 
     //     //Having a result means that we write. But we are not incurring Peloton cost (finding right version, finding snapshot)
     // }
-    // return queryResultBuilder.get_result()->SerializeAsString(); 
-    
+    // return queryResultBuilder.get_result()->SerializeAsString();
+
+    // if(params.use_sharded_db){
+        // Per-shard local execution point. Hit by BOTH the regular/eager path and the
+        // retry/sync path (read_materialized=true). Logs the local read set + result.
+        // LogShardedReadSetDebug(read_materialized ? "exec-query-local[SYNC]" : "exec-query-local[EAGER]",
+        //         query_md,
+        //         *queryReadSetMgr.read_set,
+        //         "",
+        //         false);
+        // Warning("Local exec result for Query[%lu:%lu:%lu] (%s). result = \n %s",
+        //         query_md->query_seq_num,
+        //         query_md->client_id,
+        //         query_md->retry_version,
+        //         read_materialized ? "SYNC" : "EAGER",
+        //         SummarizePayloadForWarning(serialized_result, 5, 12).c_str());
+    // }
+
     return serialized_result;
 }
 
@@ -288,15 +319,25 @@ void Server::ExecQueryEagerly(queryMetaDataMap::accessor &q, QueryMetaData *quer
         // should only run for picked local query...
         query_md->local_fragment_payloads[query_md->this_local_fragment] = result;
         query_md->pending_local_fragment_ids.erase(query_md->this_local_fragment); // could reuse has_result?
+        // Dispatch new-style deferred fragments now that the local fragment result is available.
+        if (!query_md->deferred_queries.empty()) {
+            DispatchDeferredQueries(query_md, queryId);
+        }
     }
-    AppendReadSet(query_md->queryResultReply->mutable_result()->mutable_query_read_set(), local_read_set);
-    if(query_md->designated_for_reply){
-            query_md->queryResultReply->mutable_result()->set_query_result(result);
-            //query_md->queryResult->set_query_result(dummy_result); //TODO: replace with real result
-    }
-    else{
-            query_md->queryResultReply->mutable_result()->set_query_result(result); //set for non-query manager.
-            //query_md->queryResult->set_query_result(dummy_result);
+
+    // If DispatchDeferredQueries resolved the query locally (empty join or all-local exec),
+    // it clears fanout_started. In that case, the final result is already stored in
+    // local_fragment_payloads[this_local_fragment]; use it rather than the partial fragment result.
+    const bool fanout_resolved_locally = coordinator_fanout && !query_md->fanout_started;
+    if (fanout_resolved_locally) {
+        auto it = query_md->local_fragment_payloads.find(query_md->this_local_fragment);
+        if (it != query_md->local_fragment_payloads.end()) {
+            query_md->queryResultReply->mutable_result()->set_query_result(it->second);
+        }
+    } else {
+        // add to readset only if fanout was not resolved locally in local dispatch
+        query_md->queryResultReply->mutable_result()->set_query_result(result);
+        AppendReadSet(query_md->queryResultReply->mutable_result()->mutable_query_read_set(), local_read_set);
     }
 
     SendQueryReply(query_md);
@@ -1290,7 +1331,9 @@ std::string Server::ExecMultiShardQuery(QueryMetaData *query_md, proto::QueryRes
             }
 
             const bool join_query = IsLikelyJoinSql(query_md->fanout_root_query_cmd);
+            const char *merge_path = "none";
             if (join_query && has_empty_join_input) {
+                merge_path = "short_circuit_empty_join";
                 const uint64_t build_empty_join = NowMonotonicMicros();
                 Debug("Coordinator short-circuits decomposed merge for Query[%lu:%lu:%lu]: join input table %s has 0 rows (local_rows=%ld remote_rows=%ld). Skipping deferred scans and temp-table materialization.",
                         query_md->query_seq_num,
@@ -1302,6 +1345,12 @@ std::string Server::ExecMultiShardQuery(QueryMetaData *query_md, proto::QueryRes
                 merged_payload = BuildShortCircuitJoinPayload(query_md->fanout_root_query_cmd);
                 merged = true;
                 empty_join_tracker.add(NowMonotonicMicros()-build_empty_join);
+                Debug("MergePathDebug Query[%lu:%lu:%lu] replica=%lu PATH=%s merged_rows=%ld empty_table=%s (local=%ld remote=%ld) cmd=%s",
+                        query_md->query_seq_num, query_md->client_id, query_md->retry_version,
+                        idx, merge_path, static_cast<long>(GetPayloadRowCount(merged_payload)),
+                        empty_join_table.c_str(), static_cast<long>(empty_join_local_rows),
+                        static_cast<long>(empty_join_remote_rows),
+                        TruncateSqlForWarning(query_md->fanout_root_query_cmd).c_str());
             } else {
                 proto::ReadSet deferred_read_set;
                 QueryReadSetMgr deferred_rsm(&deferred_read_set, groupIdx, query_md->useOptimisticTxId);
@@ -1363,11 +1412,98 @@ std::string Server::ExecMultiShardQuery(QueryMetaData *query_md, proto::QueryRes
                     query_md->client_id,
                     query_md->retry_version,
                     query_md->fanout_root_query_cmd.c_str());
-                if(query_md->only_stitch) {
+                if (query_md->point_query_aligned) {
+                    // Positional join: align each driving row with the result of the
+                    // point query issued for that exact row (see DispatchDeferredQueries).
+                    ShardedTableStore::PointQueryJoinAlignment aligned;
+                    aligned.driving_table = query_md->point_query_driving_table;
+                    aligned.deferred_table = query_md->point_query_deferred_table;
+                    auto it_drv = query_md->local_fragment_payloads.find(query_md->point_query_driving_fragment_id);
+                    uint64_t missing_fragment_payloads = 0;
+                    if (it_drv != query_md->local_fragment_payloads.end()) {
+                        aligned.driving_payload = it_drv->second;
+                        aligned.deferred_payloads_by_row.resize(query_md->point_query_num_rows);
+
+                        // The positional merge indexes deferred payloads by driving-row
+                        // position, so it is sound only when every driving row's point
+                        // query actually came back. A payload that never arrived (as
+                        // opposed to one that arrived empty) silently contributes no
+                        // output row for that driving row, while the corresponding inner
+                        // read still counts toward the union read set -- two replicas
+                        // then publish the same read hash for different results.
+                        bool wellformed =
+                            GetPayloadRowCount(aligned.driving_payload) ==
+                                static_cast<int64_t>(query_md->point_query_num_rows);
+
+                        for (const auto &rf : query_md->point_query_row_to_fragments) {
+                            const uint64_t row = rf.first;
+                            if (row >= aligned.deferred_payloads_by_row.size()) {
+                                wellformed = false;
+                                continue;
+                            }
+                            for (const uint64_t fid : rf.second) {
+                                auto itr = query_md->remote_fragment_payloads.find(fid);
+                                if (itr != query_md->remote_fragment_payloads.end()) {
+                                    aligned.deferred_payloads_by_row[row].push_back(itr->second);
+                                    continue;
+                                }
+                                auto itl = query_md->local_fragment_payloads.find(fid);
+                                if (itl != query_md->local_fragment_payloads.end()) {
+                                    aligned.deferred_payloads_by_row[row].push_back(itl->second);
+                                    continue;
+                                }
+                                missing_fragment_payloads++;
+                                wellformed = false;
+                            }
+                        }
+                        aligned.valid = wellformed;
+                    }
+                    // Only take the positional path when the alignment is well-formed;
+                    // otherwise leave merged=false so we fall back to the correct
+                    // (union-aware) re-execution path below rather than a nested join
+                    // over the per-row point-query payloads.
+                    // Per-driving-row payload accounting: a driving row whose deferred
+                    // slot is empty produces no output row even though its inner read
+                    // is still in the (union) read set — the read-set vs result skew.
+                    if (aligned.valid) {
+                        uint64_t empty_slots = 0;
+                        for (size_t r = 0; r < aligned.deferred_payloads_by_row.size(); ++r) {
+                            uint64_t deferred_rows = 0;
+                            for (const auto &dp : aligned.deferred_payloads_by_row[r]) {
+                                deferred_rows += static_cast<uint64_t>(GetPayloadRowCount(dp));
+                            }
+                            if (aligned.deferred_payloads_by_row[r].empty() || deferred_rows == 0) empty_slots++;
+                            Debug("MergePathDebug Query[%lu:%lu:%lu] replica=%lu path=positional driving_row=%zu fragments=%zu deferred_rows=%lu",
+                                    query_md->query_seq_num, query_md->client_id, query_md->retry_version,
+                                    idx, r, aligned.deferred_payloads_by_row[r].size(), deferred_rows);
+                        }
+                        Debug("MergePathDebug Query[%lu:%lu:%lu] replica=%lu path=positional driving_rows=%lu empty_slots=%lu",
+                                query_md->query_seq_num, query_md->client_id, query_md->retry_version,
+                                idx, query_md->point_query_num_rows, empty_slots);
+                        merged = sharded_store->MergeJoinPayloads(
+                            query_md->fanout_root_query_cmd,
+                            table_payloads,
+                            merged_payload,
+                            groupIdx,
+                            &aligned);
+                        if (merged) merge_path = "positional";
+                    } else {
+                        Debug("MergePathDebug Query[%lu:%lu:%lu] replica=%lu path=positional_invalid (driving_fragment=%lu found=%d driving_rows=%ld expected=%lu missing_fragment_payloads=%lu) -> falling back",
+                                query_md->query_seq_num, query_md->client_id, query_md->retry_version,
+                                idx, query_md->point_query_driving_fragment_id,
+                                it_drv != query_md->local_fragment_payloads.end(),
+                                static_cast<long>(it_drv != query_md->local_fragment_payloads.end()
+                                    ? GetPayloadRowCount(it_drv->second) : -1),
+                                query_md->point_query_num_rows,
+                                missing_fragment_payloads);
+                    }
+                } else if(query_md->only_stitch) {
                     merged = sharded_store->MergeJoinPayloads(
                         query_md->fanout_root_query_cmd,
                         table_payloads,
-                        merged_payload);
+                        merged_payload,
+                        groupIdx);
+                    if (merged) merge_path = "only_stitch";
                 }
                 if(!merged) {
                     merged = sharded_store->MergeShardResultsAndReExecute(
@@ -1376,8 +1512,25 @@ std::string Server::ExecMultiShardQuery(QueryMetaData *query_md, proto::QueryRes
                         query_md->ts,
                         merged_payload,
                         recreate_table ? query_md->pipeline : nullptr);
+                    if (merged) merge_path = "reexecute";
                 }
                 merge_and_execute_tracker.add(NowMonotonicMicros()-merge_start);
+
+                // Consolidated merge-path summary: compare across replicas to spot
+                // path divergence (same read hash, different result row count).
+                std::string per_table_counts;
+                for (const auto &tp : table_payloads) {
+                    int64_t rows = 0;
+                    for (const std::string &p : tp.second) rows += GetPayloadRowCount(p);
+                    if (!per_table_counts.empty()) per_table_counts += ", ";
+                    per_table_counts += tp.first + "=" + std::to_string(rows) +
+                                        "(" + std::to_string(tp.second.size()) + "p)";
+                }
+                Debug("MergePathDebug Query[%lu:%lu:%lu] replica=%lu PATH=%s merged_rows=%ld input_tables=[%s] cmd=%s",
+                        query_md->query_seq_num, query_md->client_id, query_md->retry_version,
+                        idx, merge_path, static_cast<long>(GetPayloadRowCount(merged_payload)),
+                        per_table_counts.c_str(),
+                        TruncateSqlForWarning(query_md->fanout_root_query_cmd).c_str());
             }
         } else if(query_md->forwarded_og_query) {
             Debug("executing forwarded og query");
@@ -1401,7 +1554,30 @@ std::string Server::ExecMultiShardQuery(QueryMetaData *query_md, proto::QueryRes
                 query_md->fanout_is_decomposed ? "decomposed" : "whole");
                 // SummarizePayloadForWarning(merged_payload, 2, 4).c_str());
     }
-    UW_ASSERT(!merged_payload.empty());
+    // A merge path can legitimately report success (merged=true) while producing a
+    // result that has neither column metadata nor rows (e.g. a re-execution whose
+    // SQLResult carries no columns). Protobuf serializes such a message to an empty
+    // string, which would deserialize on the client as a malformed (not just empty)
+    // payload and trips the assert below. Synthesize a header-only payload from the
+    // query's projection so the client sees a well-formed zero-row result instead.
+    if (merged && merged_payload.empty()) {
+        const std::string &header_query = query_md->fanout_root_query_cmd.empty()
+            ? query_md->query_cmd
+            : query_md->fanout_root_query_cmd;
+        merged_payload = BuildShortCircuitJoinPayload(header_query);
+        Debug("Coordinator merged Query[%lu:%lu:%lu] produced an empty payload despite merged=true; "
+                "synthesizing header-only result from projection. cmd=%s",
+                query_md->query_seq_num, query_md->client_id, query_md->retry_version,
+                TruncateSqlForWarning(header_query).c_str());
+    } else if(!merged && merged_payload.empty()) {
+        Warning("Coordinator merged Query[%lu:%lu:%lu] produced an empty payload despite merged=false; "
+                "this is unexpected and may indicate a bug. cmd=%s",
+                query_md->query_seq_num, query_md->client_id, query_md->retry_version,
+                TruncateSqlForWarning(query_md->fanout_root_query_cmd).c_str());
+    }
+    if(merged) {
+        UW_ASSERT(!merged_payload.empty());
+    }
     return merged_payload;
 }
 
@@ -1424,10 +1600,11 @@ void Server::PlanMultiShardQuery(QueryMetaData *query_md, const std::string &que
                 target_groups_vec);
 
             std::map<uint64_t, std::vector<std::pair<std::string, std::string>>> fragments_by_group;
-            for (const auto &fragment : fragments) {
-                const uint64_t target_group = std::get<0>(fragment);
-                const std::string &table_name = std::get<1>(fragment);
-                const std::string &sql = std::get<2>(fragment);
+            for (size_t frag_idx = 0; frag_idx < fragments.size(); ++frag_idx) {
+                const auto &fragment = fragments[frag_idx];
+                const uint64_t target_group = fragment.target_group;
+                const std::string &table_name = fragment.table_name;
+                const std::string &sql = fragment.sql;
                 if (sql.empty()) {
                     Debug("Sharded DB generated invalid fragment for Query[%lu:%lu:%lu]. target_group=%lu table=%s sql=%s",
                             query_md->query_seq_num,
@@ -1449,29 +1626,31 @@ void Server::PlanMultiShardQuery(QueryMetaData *query_md, const std::string &que
                         target_group,
                         table_name.c_str(),
                         TruncateSqlForWarning(sql).c_str());
-                fragments_by_group[target_group].push_back({table_name, sql});
+                if(fragment.depends_on.size() > 0) {
+                    query_md->deferred_queries.push_back(fragment);
+                } else {
+                    fragments_by_group[target_group].push_back({table_name, sql});
+                }
+            }
+            // Assert that every deferred query depends only on local-group fragments.
+            for (const auto &dq : query_md->deferred_queries) {
+                for (size_t dep_idx : dq.depends_on) {
+                    UW_ASSERT(dep_idx < fragments.size());
+                    UW_ASSERT(fragments[dep_idx].target_group == static_cast<uint64_t>(groupIdx));
+                }
             }
             plan_tracker.add(NowMonotonicMicros()-coord_planning_start);
 
             if (!fragments_by_group.empty()) {
                 const bool all_fragments_local =
                     fragments_by_group.size() == 1 &&
-                    fragments_by_group.find(static_cast<uint64_t>(groupIdx)) != fragments_by_group.end();
+                    fragments_by_group.find(static_cast<uint64_t>(groupIdx)) != fragments_by_group.end()
+                    && query_md->deferred_queries.size() == 0;
                 const bool has_remote_fragments = !all_fragments_local;
 
                 if (all_fragments_local) {
                     use_decomposed_path = true;
-                    query_md->fanout_started = false;
-                    query_md->fanout_is_decomposed = false;
-                    // query_md->pending_remote_groups.clear();
-                    query_md->pending_remote_fragment_ids.clear();
-                    query_md->verified_remote_fragment_ids.clear();
-                    // query_md->remote_result_payloads.clear();
-                    query_md->remote_fragment_payloads.clear();
-                    query_md->fanout_fragment_table_names.clear();
-                    query_md->deferred_local_fragments.clear();
-                    query_md->local_fragment_table_names.clear();
-                    query_md->pending_local_fragment_ids.clear();
+                    ClearMultiShardFanoutMetadata(query_md);
                     query_md->query_cmd = query_md->fanout_root_query_cmd.empty()
                         ? query_md->query_cmd
                         : query_md->fanout_root_query_cmd;
@@ -1705,6 +1884,10 @@ void Server::PlanMultiShardQuery(QueryMetaData *query_md, const std::string &que
                         //     create_temp_tracker.add(NowMonotonicMicros() - create_temp);
                         // }
                     }
+                    // Record the next available fragment ID so DispatchDeferredQueries can
+                    // assign non-overlapping IDs to new-style deferred fragments.
+                    query_md->deferred_fragment_id_base = fragment_id;
+
                     if(query_md->deferred_local_fragments.size() > 0) {
                         // build deferred local fragments
                         uint64_t count = 0;
@@ -1768,7 +1951,18 @@ void Server::RunRemainingLocalFragments(QueryMetaData *query_md, const std::stri
                     if (q_md->profile_split_dispatch_us != 0) {
                         wait_for_sharded_tracker.add(NowMonotonicMicros() - q_md->profile_split_dispatch_us);
                     }
-                    SendQueryReply(q_md);
+                    if (q_md->sync_deferred_dispatch) {
+                        // Sync-path deferred dispatch finished while we were waiting on a
+                        // remaining local non-deferred fragment; finalize with a sync reply.
+                        Debug("Sync-path deferred dispatch for Query[%lu:%lu:%lu]: last local fragment completed; merging and sending sync reply",
+                                q_md->query_seq_num, q_md->client_id, q_md->retry_version);
+                        q_md->queryResultReply->mutable_result()->set_query_result(
+                            ExecMultiShardQuery(q_md, q_md->queryResultReply->mutable_result(), true));
+                        q_md->has_result = true;
+                        SendQueryReply(q_md, true);
+                    } else {
+                        SendQueryReply(q_md);
+                    }
                 }
             }
             return nullptr;
@@ -1837,6 +2031,528 @@ void Server::BuildDeferredJoinTemplate(QueryMetaData *query_md, uint64_t fragmen
     }
 }
 
+void Server::ClearMultiShardFanoutMetadata(QueryMetaData *query_md) {
+    query_md->fanout_started = false;
+    query_md->fanout_is_decomposed = false;
+    query_md->pending_remote_fragment_ids.clear();
+    query_md->verified_remote_fragment_ids.clear();
+    query_md->remote_fragment_payloads.clear();
+    query_md->remote_fragment_sql.clear();
+    query_md->fanout_fragment_table_names.clear();
+    query_md->deferred_local_fragments.clear();
+    query_md->local_fragment_table_names.clear();
+    query_md->pending_local_fragment_ids.clear();
+    query_md->deferred_queries.clear();
+    query_md->sync_local_deferred_fragments.clear();
+    query_md->sync_deferred_dispatch = false;
+}
+
+void Server::DispatchDeferredQueries(QueryMetaData *query_md, const std::string &queryId,
+                                     bool sync_phase) {
+    const uint64_t dispatch_deferred_start = NowMonotonicMicros();
+    if (query_md->deferred_queries.empty()) return;
+
+    // Reset per-row alignment metadata (query_md may be reused across retries).
+    query_md->point_query_aligned = false;
+    query_md->point_query_driving_table.clear();
+    query_md->point_query_deferred_table.clear();
+    query_md->point_query_driving_fragment_id = 0;
+    query_md->point_query_num_rows = 0;
+    query_md->point_query_row_to_fragments.clear();
+    query_md->sync_local_deferred_fragments.clear();
+
+    const std::vector<int> empty_txn_groups;
+    uint64_t frag_id = query_md->deferred_fragment_id_base;
+
+    // Dispatch a single already-routed deferred fragment (local or remote).
+    // Returns the fragment id assigned to this dispatch.
+    auto dispatch_one = [&](uint64_t target_group, const std::string &sql,
+                             const std::string &table_name) -> uint64_t {
+        const uint64_t this_fragment_id = frag_id++;
+
+        Debug("[SYNC-STALL] DispatchDeferredQueries Query[%lu:%lu:%lu] dispatch fragment_id=%lu table=%s target_group=%lu (this_group=%d -> %s) retry_ver=%lu sql=%s",
+                query_md->query_seq_num, query_md->client_id, query_md->retry_version,
+                this_fragment_id, table_name.c_str(), target_group, groupIdx,
+                target_group == static_cast<uint64_t>(groupIdx) ? "LOCAL" : "REMOTE",
+                query_md->retry_version,
+                TruncateSqlForWarning(sql).c_str());
+        Debug("Deferred query for table %s in Query[%lu:%lu:%lu]: fragment_id=%lu target_group=%lu sql=%s",
+                table_name.c_str(),
+                query_md->query_seq_num, query_md->client_id, query_md->retry_version,
+                this_fragment_id, target_group,
+                TruncateSqlForWarning(sql).c_str());
+
+        if (target_group == static_cast<uint64_t>(groupIdx)) {
+            proto::ReadSet deferred_read_set;
+            QueryReadSetMgr deferred_rsm(&deferred_read_set, groupIdx, query_md->useOptimisticTxId);
+
+            std::string local_payload = table_store->EagerExecAndSnapshot(
+                sql,
+                query_md->ts,
+                query_md->snapshot_mgr,
+                deferred_rsm,
+                params.query_params.snapshotPrepared_k);
+            // LogShardedReadSetDebug("deferred-local-fragment[EAGER]",
+            //         query_md,
+            //         deferred_read_set,
+            //         "",
+            //         false);
+            // Warning("Deferred local fragment result for Query[%lu:%lu:%lu] fragment=%lu table=%s. result = \n %s",
+            //         query_md->query_seq_num,
+            //         query_md->client_id,
+            //         query_md->retry_version,
+            //         this_fragment_id,
+            //         table_name.c_str(),
+            //         SummarizePayloadForWarning(local_payload, 5, 12).c_str());
+            AppendReadSet(
+                query_md->queryResultReply->mutable_result()->mutable_query_read_set(),
+                deferred_read_set);
+
+            query_md->local_fragment_payloads[this_fragment_id] = std::move(local_payload);
+            query_md->local_fragment_table_names[this_fragment_id] = table_name;
+
+            // Record so the sync (snapshot) path can re-execute this local deferred
+            // fragment and re-append its reads (see HandleSyncCallback). The eager reads
+            // appended just above are wiped when the sync path rebuilds the read set.
+            query_md->sync_local_deferred_fragments.push_back({this_fragment_id, table_name, sql});
+
+        } else {
+            // Bit 15 tags the snapshot-path dispatch. The eager and sync rounds share a
+            // req_id (it only changes when retry_version does) and reuse the same fragment
+            // ids, so without this tag both rounds produce an identical fragment_req_id.
+            // The client relays fanout by req_id and drops anything it has already
+            // forwarded (forwardedShardedQueryRequestReqIds / pending.forwarded), so the
+            // sync re-dispatch would be silently swallowed and never reach the target
+            // shard, leaving every coordinator replica blocked on pending_remote forever.
+            //
+            // Only the low 16 bits are touched: the client recovers the root request via
+            // req_id >> 16 (ResolveRootRelayReqId), and fragment ids stay untouched in the
+            // messages themselves, so response matching (which keys on fragment_id) is
+            // unaffected. Safe while fragment ids stay below 0x8000.
+            UW_ASSERT(this_fragment_id < 0x8000);
+            const uint64_t fragment_req_id =
+                (query_md->req_id << 16) ^ this_fragment_id ^ (sync_phase ? 0x8000ULL : 0ULL);
+
+            proto::Query subquery;
+            subquery.set_query_cmd(sql);
+            subquery.set_query_manager(target_group);
+            subquery.set_primary_coordinator_group(query_md->primary_coordinator_group);
+            subquery.add_initial_target_groups(target_group);
+            subquery.mutable_timestamp()->set_timestamp(query_md->ts.getTimestamp());
+            subquery.mutable_timestamp()->set_id(query_md->ts.getID());
+            subquery.set_relay_query_id(queryId);
+            subquery.set_relay_fragment_id(this_fragment_id);
+            subquery.set_query_seq_num(query_md->query_seq_num);
+            subquery.set_client_id(query_md->client_id);
+            subquery.set_retry_version(query_md->retry_version);
+
+            // If a payload for this fragment id is already cached AND the SQL we are about
+            // to dispatch is byte-identical to what produced it, reuse the cached result
+            // instead of re-dispatching. This is not just an optimization: the deferred
+            // subquery carries retry_version 0, so its queryId is a pure function of the
+            // SQL. If the SQL is unchanged the target shard has already executed this exact
+            // queryId (executed_query=1) and will DROP a re-dispatch as a duplicate
+            // (HandleQuery "Already received Sync or Query ... Skipping Query"), so no reply
+            // would ever come back. This is the common sync-path case: the eager round
+            // fetched a quorum-certified deferred result, but the *driving* fragment
+            // diverged across replicas and failed the client quorum; after the snapshot
+            // re-execution the driving result converges to the same value, so the re-bound
+            // deferred SQL is identical and the cached payload is exactly what we need.
+            const auto cached_payload_it = query_md->remote_fragment_payloads.find(this_fragment_id);
+            const auto cached_sql_it = query_md->remote_fragment_sql.find(this_fragment_id);
+            if (cached_payload_it != query_md->remote_fragment_payloads.end() &&
+                cached_sql_it != query_md->remote_fragment_sql.end() &&
+                cached_sql_it->second == sql) {
+                Debug("[SYNC-STALL] DispatchDeferredQueries Query[%lu:%lu:%lu] fragment_id=%lu REUSING cached remote payload (SQL unchanged); not re-dispatching to target_group=%lu",
+                        query_md->query_seq_num, query_md->client_id, query_md->retry_version,
+                        this_fragment_id, target_group);
+                query_md->fanout_fragment_table_names[this_fragment_id] = table_name;
+                // Leave the fragment out of pending_remote_fragment_ids: its result is
+                // already present, so the readiness check must treat it as satisfied.
+                return this_fragment_id;
+            }
+
+            proto::QueryRequest subquery_req;
+            subquery_req.set_req_id(fragment_req_id);
+            subquery_req.set_designated_for_reply(false);
+            subquery_req.set_eager_exec(true);
+            *subquery_req.mutable_query() = subquery;
+
+            proto::ShardedQueryRequest fanout_msg;
+            fanout_msg.set_req_id(fragment_req_id);
+            fanout_msg.set_replica_id(id);
+            fanout_msg.set_target_group(target_group);
+            *fanout_msg.mutable_query_request() = subquery_req;
+
+            // Re-dispatch with a *different* SQL: drop all state left over from the earlier
+            // dispatch of this fragment id (eager round or a previous retry). The cached
+            // payload answers the old predicate and must not be reused or counted.
+            //
+            // Clearing it also matters for verification -- verified_remote_fragment_ids is
+            // only populated when no payload is cached, so leaving the old entry in place
+            // would silently skip the direct-send hash quorum for the new query and let the
+            // coordinator accept the first payload it receives unchecked.
+            query_md->remote_fragment_payloads.erase(this_fragment_id);
+            query_md->remote_fragment_read_sets.erase(this_fragment_id);
+            query_md->remote_fragment_data_hashes.erase(this_fragment_id);
+            query_md->remote_fragment_hashes.erase(this_fragment_id);
+            query_md->remote_fragment_source_groups.erase(this_fragment_id);
+            query_md->remote_fragment_source_replicas.erase(this_fragment_id);
+            query_md->remote_fragment_matching_replicas.erase(this_fragment_id);
+            query_md->remote_fragment_fetch_inflight.erase(this_fragment_id);
+            query_md->remote_fragment_fetch_responses.erase(this_fragment_id);
+
+            query_md->remote_fragment_sql[this_fragment_id] = sql;
+            query_md->pending_remote_fragment_ids.insert(this_fragment_id);
+            query_md->fanout_fragment_table_names[this_fragment_id] = table_name;
+            if (params.direct_send_to_replica) {
+                query_md->verified_remote_fragment_ids.insert(this_fragment_id);
+            }
+
+            if (params.direct_send_to_replica) {
+                fanout_msg.set_sent_group(groupIdx);
+                transport->SendMessageToReplica(this, target_group, idx, fanout_msg);
+                if (!params.ignore_subquery_confirmation) {
+                    transport->SendMessage(this, *query_md->original_client, fanout_msg);
+                }
+            } else {
+                transport->SendMessage(this, *query_md->original_client, fanout_msg);
+            }
+        }
+        return this_fragment_id;
+    };
+
+    // Pre-pass: build the full dispatch list before sending anything.
+    // This lets us detect the all-local case and fall back to executing the
+    // original query directly instead of decomposing + merging.
+    // driving_row >= 0 marks a per-row point query (used for positional merge);
+    // driving_row == -1 marks a legacy value-set-grouped fragment.
+    struct DispatchEntry { uint64_t target_group; std::string sql; std::string table_name; int64_t driving_row; };
+    std::vector<DispatchEntry> dispatch_list;
+    bool all_local = true;
+    bool short_circuit_empty_join = false;
+    std::string short_circuit_payload;
+
+    // Per-row point-query alignment is only sound when there is a single deferred
+    // table, so the merge can align one deferred table against one driving table.
+    const bool single_deferred = (query_md->deferred_queries.size() == 1);
+    bool aligned_built = false;
+    std::string aligned_driving_table;
+    std::string aligned_deferred_table;
+    uint64_t aligned_driving_fid = 0;
+    uint64_t aligned_num_rows = 0;
+
+    for (const auto &dq : query_md->deferred_queries) {
+
+        if (dq.dependent_predicate_column.empty() || dq.dependency_columns.empty() || dq.table_name.empty()) {
+            Debug("Deferred query for Query[%lu:%lu:%lu] is missing predicate or dependency column; skipping",
+                    query_md->query_seq_num, query_md->client_id, query_md->retry_version);
+            continue;
+        }
+
+        // Destination (dependent-table) columns carrying the join predicate.
+        const std::vector<std::string>* dest_cols_ptr = nullptr;
+        std::vector<std::string> single_dest_col_vec;
+        if (!dq.dependent_predicate_columns.empty()) {
+            dest_cols_ptr = &dq.dependent_predicate_columns;
+        } else {
+            single_dest_col_vec = {dq.dependent_predicate_column};
+            dest_cols_ptr = &single_dest_col_vec;
+        }
+        const std::vector<std::string>& dest_cols = *dest_cols_ptr;
+
+        const size_t num_cols = std::min(dq.dependency_columns.size(), dest_cols.size());
+
+        // Find the shard-key column index in dest_cols (matches dependent_predicate_column).
+        int shard_key_col_idx = 0;
+        for (size_t ci = 0; ci < dest_cols.size(); ++ci) {
+            if (dest_cols[ci] == dq.dependent_predicate_column) {
+                shard_key_col_idx = static_cast<int>(ci);
+                break;
+            }
+        }
+
+        // Per-column candidate names used to locate the dependency columns in payloads.
+        std::vector<std::vector<std::string>> per_col_candidates(num_cols);
+        for (size_t ci = 0; ci < num_cols; ++ci) {
+            const std::string bare = StripQualifier(dq.dependency_columns[ci]);
+            per_col_candidates[ci].push_back(bare);
+            if (ci < dq.dependency_source_tables.size() && !dq.dependency_source_tables[ci].empty()) {
+                per_col_candidates[ci].push_back(dq.dependency_source_tables[ci] + "." + bare);
+            }
+        }
+
+        // ---- Preferred path: one point query per driving-result row. ----
+        // For each row of the local driving payload, build a fully-bound point query
+        // (every join column = that row's value) and route it to the owning shard.
+        // The i-th driving row therefore lines up with the i-th point-query result,
+        // which lets MergeJoinPayloads do a positional join instead of a nested one.
+        bool used_point_query = false;
+        if (single_deferred) {
+            // Locate a local fragment payload that contains all dependency columns,
+            // preferring the primary driving fragment (this_local_fragment).
+            uint64_t driving_fid = 0;
+            bool found_driving = false;
+            std::vector<std::vector<std::string>> row_values;
+            auto try_extract = [&](uint64_t fid, const std::string &payload) -> bool {
+                std::vector<std::vector<std::string>> rv;
+                if (ExtractPerRowColumnValues(payload, per_col_candidates, &rv)) {
+                    driving_fid = fid;
+                    row_values = std::move(rv);
+                    found_driving = true;
+                    return true;
+                }
+                return false;
+            };
+            auto it_primary = query_md->local_fragment_payloads.find(query_md->this_local_fragment);
+            if (it_primary != query_md->local_fragment_payloads.end()) {
+                try_extract(it_primary->first, it_primary->second);
+            }
+            if (!found_driving) {
+                for (const auto &entry : query_md->local_fragment_payloads) {
+                    if (try_extract(entry.first, entry.second)) break;
+                }
+            }
+
+            if (found_driving) {
+                used_point_query = true;
+                aligned_built = true;
+                aligned_driving_fid = driving_fid;
+                auto it_name = query_md->local_fragment_table_names.find(driving_fid);
+                aligned_driving_table =
+                    (it_name != query_md->local_fragment_table_names.end()) ? it_name->second : std::string();
+                aligned_deferred_table = dq.table_name;
+                aligned_num_rows = row_values.size();
+
+                // Build a fully-bound point query for one driving row.
+                auto build_point_sql = [&](const std::vector<std::string>& vals) -> std::string {
+                    std::ostringstream ss;
+                    ss << "SELECT * FROM " << dq.table_name << " WHERE ";
+                    for (size_t ci = 0; ci < num_cols; ++ci) {
+                        if (ci > 0) ss << " AND ";
+                        const std::string& v = vals[ci];
+                        ss << dest_cols[ci] << " = ";
+                        if (IsNumericLiteral(v)) ss << v;
+                        else ss << "'" << EscapeSqlLiteral(v) << "'";
+                    }
+                    return ss.str();
+                };
+
+                size_t built_count = 0;
+                for (size_t r = 0; r < row_values.size(); ++r) {
+                    const auto& vals = row_values[r];
+                    // A row with a NULL/empty join key cannot match in an inner join — skip it.
+                    bool any_missing = false;
+                    for (size_t ci = 0; ci < num_cols; ++ci) {
+                        if (vals[ci].empty()) { any_missing = true; break; }
+                    }
+                    if (any_missing) continue;
+
+                    const std::string point_sql = build_point_sql(vals);
+                    const uint64_t shard = static_cast<uint64_t>((*part)(
+                        dq.table_name, point_sql,
+                        static_cast<uint64_t>(numShards), groupIdx, empty_txn_groups, false));
+                    const uint64_t tgt = (shard == kAllShardsPartition)
+                        ? static_cast<uint64_t>(groupIdx)
+                        : shard % static_cast<uint64_t>(numGroups);
+                    dispatch_list.push_back({tgt, point_sql, dq.table_name, static_cast<int64_t>(r)});
+                    if (tgt != static_cast<uint64_t>(groupIdx)) all_local = false;
+                    ++built_count;
+                    Debug("Point query created: %s for shard %lu", point_sql.c_str(), tgt);
+                }
+
+                if (built_count == 0) {
+                    // No point queries could be created from the driving rows → empty inner join.
+                    Debug("Deferred query for table %s in Query[%lu:%lu:%lu] produced no point queries "
+                            "(driving side empty / all join keys NULL); short-circuiting with empty result",
+                            dq.table_name.c_str(),
+                            query_md->query_seq_num, query_md->client_id, query_md->retry_version);
+                    const std::string& root_query = query_md->fanout_root_query_cmd.empty()
+                        ? query_md->query_cmd : query_md->fanout_root_query_cmd;
+                    short_circuit_payload = BuildShortCircuitJoinPayload(root_query);
+                    short_circuit_empty_join = true;
+                    query_md->queryResultReply->mutable_result()->mutable_query_read_set()->Clear();
+                    break;
+                }
+            }
+        }
+
+        if (used_point_query) continue;
+
+        // ---- Fallback path: legacy value-set grouping (one query per shard). ----
+        // 1. Collect per-column value sets from local fragment payloads.
+        std::vector<std::set<std::string>> per_col_values(num_cols);
+        for (size_t ci = 0; ci < num_cols; ++ci) {
+            for (const auto &entry : query_md->local_fragment_payloads) {
+                Debug("Collecting values for deferred query column '%s' from local fragment %lu with candidates %s",
+                        dq.dependency_columns[ci].c_str(), entry.first, VectorToString(per_col_candidates[ci]).c_str());
+                CollectColumnValuesFromPayload(entry.second, per_col_candidates[ci], &per_col_values[ci]);
+            }
+        }
+
+        bool any_col_empty = false;
+        for (const auto &vs : per_col_values) {
+            if (vs.empty()) { any_col_empty = true; break; }
+        }
+        if (any_col_empty) {
+            Debug("Deferred query for table %s in Query[%lu:%lu:%lu] has no dependency values — "
+                    "join input is empty; short-circuiting with empty result",
+                    dq.table_name.c_str(),
+                    query_md->query_seq_num, query_md->client_id, query_md->retry_version);
+            const std::string& root_query = query_md->fanout_root_query_cmd.empty()
+                ? query_md->query_cmd : query_md->fanout_root_query_cmd;
+            short_circuit_payload = BuildShortCircuitJoinPayload(root_query);
+            short_circuit_empty_join = true;
+            query_md->queryResultReply->mutable_result()->mutable_query_read_set()->Clear();
+            break;
+        }
+
+        const std::vector<std::string> shard_key_vals_vec(
+            per_col_values[shard_key_col_idx].begin(),
+            per_col_values[shard_key_col_idx].end());
+
+        // 2. Group shard-key values by target group via the partitioner.
+        std::map<uint64_t, std::vector<std::string>> groups_to_shard_vals;
+        part->GroupValuesByShard(dq.table_name, shard_key_vals_vec,
+                                  static_cast<uint64_t>(numShards),
+                                  static_cast<uint64_t>(numGroups),
+                                  groups_to_shard_vals);
+
+        // 3. Build SQL for a given shard-key subset; non-shard-key cols use the full set.
+        auto build_sql = [&](const std::vector<std::string>& sk_vals) -> std::string {
+            std::ostringstream ss;
+            ss << "SELECT * FROM " << dq.table_name << " WHERE ";
+            for (size_t ci = 0; ci < num_cols; ++ci) {
+                if (ci > 0) ss << " AND ";
+                const std::vector<std::string>* vp;
+                std::vector<std::string> tmp;
+                if (static_cast<int>(ci) == shard_key_col_idx) {
+                    vp = &sk_vals;
+                } else {
+                    tmp.assign(per_col_values[ci].begin(), per_col_values[ci].end());
+                    vp = &tmp;
+                }
+                if (vp->size() == 1) {
+                    const auto& v = (*vp)[0];
+                    ss << dest_cols[ci] << " = ";
+                    if (IsNumericLiteral(v)) ss << v;
+                    else ss << "'" << EscapeSqlLiteral(v) << "'";
+                } else {
+                    ss << "(";
+                    bool first = true;
+                    for (const auto& v : *vp) {
+                        if (!first) ss << " OR ";
+                        ss << dest_cols[ci] << " = ";
+                        if (IsNumericLiteral(v)) ss << v;
+                        else ss << "'" << EscapeSqlLiteral(v) << "'";
+                        first = false;
+                    }
+                    ss << ")";
+                }
+            }
+            Debug("Building sql fallback for query %s", ss.str().c_str());
+            return ss.str();
+        };
+
+        // 4. Resolve target groups; accumulate into dispatch_list.
+        const bool only_broadcast = (groups_to_shard_vals.size() == 1 &&
+                                     groups_to_shard_vals.count(kAllShardsPartition));
+        if (only_broadcast) {
+            const std::string full_sql = build_sql(shard_key_vals_vec);
+            const uint64_t shard = static_cast<uint64_t>((*part)(
+                dq.table_name, full_sql,
+                static_cast<uint64_t>(numShards), groupIdx, empty_txn_groups, false));
+            const uint64_t tgt = (shard == kAllShardsPartition)
+                ? static_cast<uint64_t>(groupIdx)
+                : shard % static_cast<uint64_t>(numGroups);
+            dispatch_list.push_back({tgt, full_sql, dq.table_name, -1});
+            if (tgt != static_cast<uint64_t>(groupIdx)) all_local = false;
+        } else {
+            // Expand any residual kAllShardsPartition values to every group.
+            if (groups_to_shard_vals.count(kAllShardsPartition)) {
+                auto bcast = std::move(groups_to_shard_vals[kAllShardsPartition]);
+                groups_to_shard_vals.erase(kAllShardsPartition);
+                for (uint64_t g = 0; g < static_cast<uint64_t>(numGroups); ++g) {
+                    for (const auto& v : bcast) groups_to_shard_vals[g].push_back(v);
+                }
+            }
+            for (const auto& [tgt, sk_vals] : groups_to_shard_vals) {
+                if (sk_vals.empty()) continue;
+                dispatch_list.push_back({tgt, build_sql(sk_vals), dq.table_name, -1});
+                if (tgt != static_cast<uint64_t>(groupIdx)) all_local = false;
+            }
+        }
+    }
+
+    // Empty-join short-circuit: one join side returned 0 rows → entire result is empty.
+    if (short_circuit_empty_join) {
+        query_md->local_fragment_payloads.clear();
+        query_md->local_fragment_payloads[query_md->this_local_fragment] = std::move(short_circuit_payload);
+        //TODO: Should we clear multi shard metadata? What if replica is inconsistent and we need to sync retry the query?        
+        ClearMultiShardFanoutMetadata(query_md);
+        query_md->forwarded_og_query = true;
+        deferred_query_tracker.add(NowMonotonicMicros() - dispatch_deferred_start);
+        return;
+    }
+
+    // All deferred queries resolve to the local shard: execute the original query
+    // directly instead of decomposing + merging.  This avoids an unnecessary
+    // split/merge round-trip when all relevant data is co-located on this shard.
+    // TODO: For some queries, when they are first executed they are local
+    // but on the sync path some fragments of the query may be remote.
+    // Need to handle this on the sync path, but for now assume that the query
+    // is fully local if it was fully local on the first execution.
+    // if (all_local && !dispatch_list.empty()) {
+    //     const std::string& root_query = query_md->fanout_root_query_cmd.empty()
+    //         ? query_md->query_cmd : query_md->fanout_root_query_cmd;
+    //     Debug("DispatchDeferredQueries: all deferred fragments local for "
+    //             "Query[%lu:%lu:%lu] — executing original query directly %s",
+    //             query_md->query_seq_num, query_md->client_id, query_md->retry_version,
+    //             TruncateSqlForWarning(root_query).c_str());
+
+    //     proto::ReadSet full_read_set;
+    //     QueryReadSetMgr full_rsm(&full_read_set, groupIdx, query_md->useOptimisticTxId);
+
+    //     std::string full_result = table_store->EagerExecAndSnapshot(
+    //         root_query,
+    //         query_md->ts,
+    //         query_md->snapshot_mgr,
+    //         full_rsm,
+    //         params.query_params.snapshotPrepared_k);
+    //     query_md->queryResultReply->mutable_result()->mutable_query_read_set()->Clear();
+    //     AppendReadSet(
+    //         query_md->queryResultReply->mutable_result()->mutable_query_read_set(),
+    //         full_read_set);
+
+    //     query_md->local_fragment_payloads.clear();
+    //     query_md->local_fragment_payloads[query_md->this_local_fragment] = std::move(full_result);
+    //     ClearMultiShardFanoutMetadata(query_md);
+    //     query_md->forwarded_og_query = true;
+    //     return;
+    // }
+
+    // Normal multi-shard dispatch: send each pre-built entry, recording the
+    // driving-row -> fragment-id mapping for the positional merge.
+    for (const auto& entry : dispatch_list) {
+        //TODO: Optimize dispatch path by dispatching the dispatch_one function in threadpool?
+        const uint64_t fid = dispatch_one(entry.target_group, entry.sql, entry.table_name);
+        if (entry.driving_row >= 0) {
+            query_md->point_query_row_to_fragments[static_cast<uint64_t>(entry.driving_row)].push_back(fid);
+        }
+    }
+    query_md->start_dispatch_deferred_us = NowMonotonicMicros();
+
+    // Commit per-row alignment metadata so the merge can join positionally.
+    if (aligned_built && !query_md->point_query_row_to_fragments.empty()) {
+        query_md->point_query_aligned = true;
+        query_md->point_query_driving_table = aligned_driving_table;
+        query_md->point_query_deferred_table = aligned_deferred_table;
+        query_md->point_query_driving_fragment_id = aligned_driving_fid;
+        query_md->point_query_num_rows = aligned_num_rows;
+    }
+
+    deferred_query_merge_tracker.add(NowMonotonicMicros() - dispatch_deferred_start);
+}
 
 } // namespace pequinstore
 

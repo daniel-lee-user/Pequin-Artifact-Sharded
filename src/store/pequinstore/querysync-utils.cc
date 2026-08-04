@@ -42,6 +42,7 @@ bool IsNumericLiteral(const std::string &v) {
     if (v.empty()) return false;
     size_t start = (v[0] == '-') ? 1 : 0;
     if (start >= v.size()) return false;
+    if(v[0] == '0' && v.size() > 1) return false; // if value starts with 0 it must be a string
     for (size_t i = start; i < v.size(); ++i) {
         if (!std::isdigit(static_cast<unsigned char>(v[i]))) {
             return false;
@@ -101,6 +102,42 @@ void CollectColumnValuesFromPayload(const std::string &payload,
             }
         }
     }
+}
+
+bool ExtractPerRowColumnValues(const std::string &payload,
+                               const std::vector<std::vector<std::string>> &per_col_candidates,
+                               std::vector<std::vector<std::string>> *out_rows) {
+    if (out_rows == nullptr || payload.empty()) {
+        return false;
+    }
+
+    SQLResult parsed;
+    if (!parsed.ParseFromString(payload)) {
+        return false;
+    }
+
+    // Resolve each requested column to a payload column index; bail if any is missing.
+    std::vector<int> col_idx(per_col_candidates.size(), -1);
+    for (size_t c = 0; c < per_col_candidates.size(); ++c) {
+        col_idx[c] = FindColumnIndex(parsed, per_col_candidates[c]);
+        if (col_idx[c] < 0) {
+            return false;
+        }
+    }
+
+    out_rows->clear();
+    out_rows->reserve(parsed.rows_size());
+    for (const auto &row : parsed.rows()) {
+        std::vector<std::string> vals(per_col_candidates.size());
+        for (size_t c = 0; c < per_col_candidates.size(); ++c) {
+            const int idx = col_idx[c];
+            if (idx < row.fields_size()) {
+                vals[c] = row.fields(idx).data();
+            }
+        }
+        out_rows->push_back(std::move(vals));
+    }
+    return true;
 }
 
 std::string TruncateValueForWarning(const std::string &value, size_t max_len) {

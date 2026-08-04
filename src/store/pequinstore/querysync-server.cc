@@ -446,7 +446,18 @@ void Server::HandleQuery(const TransportAddress &remote, proto::QueryRequest &ms
             query->query_seq_num(), query->client_id(), query->retry_version(), BytesToHex(queryId, 16).c_str(), msg.req_id());
     Debug("Query[%lu:%lu:%d] primary coordinator group: %lu this group %lu is internal %lu", query->query_seq_num(),
             query->client_id(), query->retry_version(), primary_coordinator_group, groupIdx, is_internal_relay_fragment);
-   
+
+    // [RELAY-FWD] Target shard received a relayed sub-query fragment. If the client FORWARDED
+    // the re-dispatch, this fires here; if a coordinator replica is stuck WAITING on a remote
+    // fragment but this never fires on the target group, the fragment died at the client relay
+    // (never reached f+1). The sync-path re-dispatch carries bit 15 set in req_id (sync_phase).
+    if(is_internal_relay_fragment && (msg.req_id() & 0x8000)){
+        Debug("[RELAY-FWD] target group %d RX relayed SYNC fragment for Query[%lu:%lu:%lu] relay_frag=%lu req-id=%lu from_replica=%d coord_group=%lu sql=%s",
+                groupIdx, query->query_seq_num(), query->client_id(), query->retry_version(),
+                query->relay_fragment_id(), msg.req_id(),
+                (int)from_replica, primary_coordinator_group, query->query_cmd().c_str());
+    }
+
     //TODO: Ideally check whether already have result or retry version is outdated Before VerifyClientQuery.
 
     //3) Check whether retry version still relevant.
@@ -505,6 +516,11 @@ void Server::HandleQuery(const TransportAddress &remote, proto::QueryRequest &ms
             }
         }
         if(!valid){
+            Debug("[SYNC-STALL] HandleQuery DROP INVALID Query[%lu:%lu:%d] (queryId=%s) is_internal_relay=%d relay_frag=%lu stored_retry_ver=%d executed_query=%d started_sync=%d waiting_sync=%d. (No progress: incoming (deferred?) query dropped -> no reply back to coordinator)",
+                    query->query_seq_num(), query->client_id(), query->retry_version(),
+                    BytesToHex(queryId, 16).c_str(), is_internal_relay_fragment,
+                    query->has_relay_fragment_id() ? query->relay_fragment_id() : 0UL,
+                    query_md->retry_version, query_md->executed_query, query_md->started_sync, query_md->waiting_sync);
             Debug("INVALID Query[%lu:%lu:%d].", query->query_seq_num(), query->client_id(), query->retry_version());
             delete query;
             if(params.mainThreadDispatching && (!params.dispatchMessageReceive || params.query_params.parallel_queries)) FreeQueryRequestMessage(&msg);
@@ -1042,10 +1058,14 @@ void Server::HandleSync(const TransportAddress &remote, proto::SyncClientProposa
     if(hasQuery){
         QueryMetaData *query_md = q->second;
         if(merged_ss->retry_version() < query_md->retry_version || (merged_ss->retry_version() == query_md->retry_version && query_md->started_sync)){
+            Debug("[SYNC-STALL] DROP Sync Query[%lu:%lu:%d]: proposed ver < stored ver %d (%d) OR started_sync=%d. has_result=%d. (No progress: sync dropped)",
+                    merged_ss->query_seq_num(), merged_ss->client_id(), merged_ss->retry_version(),
+                    query_md->retry_version, merged_ss->retry_version() < query_md->retry_version,
+                    query_md->started_sync, query_md->has_result);
             Debug("Retry version for Sync Request Query[%lu:%lu:%d] is outdated (currently %d) OR started sync.", merged_ss->query_seq_num(), merged_ss->client_id(), merged_ss->retry_version(), query_md->retry_version);
              //TODO: if have result, return result
             //if(query_md->has_result){}    // Note: if already received sync for the retry version then result will be sent...
-            delete merged_ss; 
+            delete merged_ss;
             if(params.mainThreadDispatching && (!params.dispatchMessageReceive || params.query_params.parallel_queries)) FreeSyncClientProposalMessage(&msg);
             return;
         }
@@ -1086,8 +1106,11 @@ void Server::HandleSync(const TransportAddress &remote, proto::SyncClientProposa
     if(re_check){ //must re-check retry-version because tbb lookup and insert are not atomic...
         //Ignore if retry version old, or we already started sync for this retry version.
         if(merged_ss->retry_version() < query_md->retry_version || (merged_ss->retry_version() == query_md->retry_version && query_md->started_sync)){
+            Debug("[SYNC-STALL] DROP Sync (re_check) Query[%lu:%lu:%d]: proposed ver < stored ver %d OR started_sync=%d. (No progress: sync dropped)",
+                    merged_ss->query_seq_num(), merged_ss->client_id(), merged_ss->retry_version(),
+                    query_md->retry_version, query_md->started_sync);
             Debug("Retry version for Sync Request Query[%lu:%lu:%d]is outdated (currently %d) OR started sync.", merged_ss->query_seq_num(), merged_ss->client_id(), merged_ss->retry_version(), query_md->retry_version);
-            delete merged_ss; 
+            delete merged_ss;
             if(params.mainThreadDispatching && (!params.dispatchMessageReceive || params.query_params.parallel_queries)) FreeSyncClientProposalMessage(&msg);
             return;
         }
@@ -1112,9 +1135,14 @@ void Server::HandleSync(const TransportAddress &remote, proto::SyncClientProposa
     Debug("Process Sync Proposal for Query[%lu:%lu:%d] or register waiting for Query: %lu", merged_ss->query_seq_num(), merged_ss->client_id(), merged_ss->retry_version(), query_md->has_query);
     stats.Increment("handle_sync");
     if(query_md->has_query){
+        Debug("[SYNC-STALL] Sync Query[%lu:%lu:%d] has_query=1 -> ProcessSync. retry_ver=%d deferred_queries=%lu fanout_decomposed=%d",
+                merged_ss->query_seq_num(), merged_ss->client_id(), merged_ss->retry_version(),
+                query_md->retry_version, query_md->deferred_queries.size(), query_md->fanout_is_decomposed);
         ProcessSync(q, remote, merged_ss, queryId, query_md);
     }
     else{ //Wait for Query to arrive first. (With FIFO channels Query should arrive first; but with multithreading, sync might be processed first.)
+        Debug("[SYNC-STALL] Sync Query[%lu:%lu:%d] has_query=0 -> RegisterWaitingSync (waiting for Query cmd to arrive). (No progress until Query arrives)",
+                merged_ss->query_seq_num(), merged_ss->client_id(), merged_ss->retry_version());
         query_md->RegisterWaitingSync(merged_ss, remote); //query_md -> waiting_sync = true
     }
    
@@ -1216,15 +1244,21 @@ void Server::ProcessSync(queryMetaDataMap::accessor &q, const TransportAddress &
 
     Debug("Query[%s][ver:%d] has been fullyMat? %d", BytesToHex(*queryId, 16).c_str(), query_md->retry_version, fullyMaterialized);
     
-    //else: if no missing Txns & all already materialized   
+    //else: if no missing Txns & all already materialized
     //Note: fullyMaterialized == missing_txns.empty() && missing_ts.empty()
     if(fullyMaterialized){
+        Debug("[SYNC-STALL] ProcessSync Query[%lu:%lu:%d] fullyMaterialized -> HandleSyncCallback. missing_txns=%lu missing_ts=%lu",
+                merged_ss->query_seq_num(), merged_ss->client_id(), merged_ss->retry_version(),
+                missing_txns.size(), missing_ts.size());
         query_md->is_waiting = false;
         return HandleSyncCallback(q, query_md, *queryId);
     }
 
 
     //Note: If query is waiting, but (byz) client supplied wrong/insufficient replicas to sync from ==> query loses liveness.
+    Debug("[SYNC-STALL] ProcessSync Query[%lu:%lu:%d] WAITING on materialization: missing_txns=%lu missing_ts=%lu replica_requests=%lu. (No progress until missing txns materialize)",
+            merged_ss->query_seq_num(), merged_ss->client_id(), merged_ss->retry_version(),
+            missing_txns.size(), missing_ts.size(), replica_requests.size());
     Debug("Query[%lu:%lu][%s][ver:%d] is waiting!", query_md->query_seq_num, query_md->client_id, BytesToHex(*queryId, 16).c_str(), query_md->retry_version);
 
     q.release();
@@ -1269,25 +1303,153 @@ void Server::HandleSyncCallback(queryMetaDataMap::accessor &q, QueryMetaData *qu
                 query_md->retry_version,
                 query_md->query_cmd.c_str(),
                 query_md->fanout_root_query_cmd.c_str());
+
+        // Re-point the SnapshotManager's local snapshot at the persistent, query_md-owned
+        // buffer before any sync-path deferred fragment runs EagerExecAndSnapshot (below or
+        // in DispatchDeferredQueries). During the snapshot-discovery phase local_ss was set to
+        // a transient buffer (e.g. the SyncReply's local_ss in ProcessQuery) that has since
+        // been freed; without this re-init, EagerExecAndSnapshot -> PopulateSnapshotFromResult
+        // -> AddToLocalSnapshot would write through a dangling pointer (heap-use-after-free).
+        // The snapshot produced here is discarded (cleared below before sending), but it needs
+        // a live target. Mirrors the eager-path setup in ExecQuery (querysync-servertools.cc).
+        query_md->snapshot_mgr.InitLocalSnapshot(
+            query_md->queryResultReply->mutable_result()->mutable_local_ss(),
+            query_md->query_seq_num, query_md->client_id, id, query_md->useOptimisticTxId);
+
         query_md->local_fragment_payloads[query_md->this_local_fragment] = ExecQuery(queryReadSetMgr, query_md, true); // should resave local result in query MD?
         query_md->local_fragment_table_names[query_md->this_local_fragment] = query_md->local_non_deferred_fragments[0].first;
-        RunRemainingLocalFragments(query_md, queryId, query_md->ts);
-        
 
-        if(!query_md->pending_local_fragment_ids.empty() || !query_md->pending_remote_fragment_ids.empty() || (!query_md->verified_remote_fragment_ids.empty() && params.direct_send_to_replica)) {
-            Debug("Waiting for remaining local/remote fragments %lu %lu %lu for Query[%lu:%lu:%lu]",
-                query_md->pending_local_fragment_ids.size(),
-                query_md->pending_remote_fragment_ids.size(),
-                query_md->verified_remote_fragment_ids.size(),
-                query_md->query_seq_num,
-                query_md->client_id,
-                query_md->retry_version);
-            q.release();
-            return;
+        bool resolved_locally_after_dispatch = false;
+        if (!query_md->deferred_queries.empty()) {
+            // Now that the non-deferred (driving) fragment has been re-executed against
+            // the materialized snapshot, re-dispatch the deferred fragments exactly like
+            // the eager path -- local ones run against the snapshot, remote ones are
+            // dispatched to their owning shards.
+            //
+            // This must happen on EVERY sync-path execution, not just retries. The
+            // deferred SQL is built by binding join-predicate values taken from the
+            // driving fragment's result; on the eager path those values come from an
+            // unsynchronized local read, so replicas that are at different points in
+            // applying concurrent writes bind *different* values (e.g. a different
+            // ib_buyer_id when a bid lands concurrently). Replaying the eager-captured
+            // sync_local_deferred_fragments SQL here would carry that divergence straight
+            // through the snapshot phase: each replica would probe the dependent table
+            // with its own stale value, produce a different result and read set, and the
+            // client would never assemble a result quorum -- which is exactly the point
+            // of running the sync path. Rebuilding from the snapshot-consistent driving
+            // result makes all replicas bind the same values and route identically.
+            //
+            // Rebuilding (rather than replaying) also re-runs partitioning, so a fragment
+            // whose owning shard changed is routed correctly.
+            Debug("Sync-path deferred dispatch for Query[%lu:%lu:%lu]: re-dispatching %lu deferred fragment(s) after re-executing non-deferred query",
+                    query_md->query_seq_num, query_md->client_id, query_md->retry_version,
+                    query_md->deferred_queries.size());
+            Debug("[SYNC-STALL] HandleSyncCallback Query[%lu:%lu:%lu] retry sync-path deferred dispatch: %lu deferred_queries, fanout_decomposed=%d, pending_remote=%lu pending_local=%lu",
+                    query_md->query_seq_num, query_md->client_id, query_md->retry_version,
+                    query_md->deferred_queries.size(), query_md->fanout_is_decomposed,
+                    query_md->pending_remote_fragment_ids.size(), query_md->pending_local_fragment_ids.size());
+            const bool was_decomposed = query_md->fanout_is_decomposed;
+            DispatchDeferredQueries(query_md, queryId, /*sync_phase=*/true);
+            // DispatchDeferredQueries may short-circuit an empty join and clear the
+            // fanout/decomposition metadata; in that case the final result already
+            // sits in local_fragment_payloads[this_local_fragment] and there is nothing
+            // left to merge.
+            if (was_decomposed && !query_md->fanout_is_decomposed) {
+                resolved_locally_after_dispatch = true;
+                auto it = query_md->local_fragment_payloads.find(query_md->this_local_fragment);
+                if (it != query_md->local_fragment_payloads.end()) {
+                    query_md->queryResultReply->mutable_result()->set_query_result(it->second);
+                }
+                query_md->has_result = true;
+                Debug("[SYNC-STALL] HandleSyncCallback Query[%lu:%lu:%lu] deferred dispatch RESOLVED LOCALLY (short-circuit empty join). Progress OK.",
+                        query_md->query_seq_num, query_md->client_id, query_md->retry_version);
+                Debug("Sync-path deferred dispatch for Query[%lu:%lu:%lu] resolved locally (short-circuit); skipping cross-shard merge",
+                        query_md->query_seq_num, query_md->client_id, query_md->retry_version);
+            } else if (!query_md->pending_remote_fragment_ids.empty()) {
+                // Remote deferred fragments are in-flight; their results arrive
+                // asynchronously via HandleShardedQueryResultData, which must finalize
+                // this query with a sync reply (see sync_deferred_dispatch).
+                query_md->sync_deferred_dispatch = true;
+                Debug("[SYNC-STALL] HandleSyncCallback Query[%lu:%lu:%lu] set sync_deferred_dispatch=1, WAITING on %lu remote deferred fragment(s): {%s}. (No progress until HandleShardedQueryResultData receives them)",
+                        query_md->query_seq_num, query_md->client_id, query_md->retry_version,
+                        query_md->pending_remote_fragment_ids.size(),
+                        FormatUint64Set(query_md->pending_remote_fragment_ids).c_str());
+                Debug("Sync-path deferred dispatch for Query[%lu:%lu:%lu]: waiting on %lu remote deferred fragment(s)",
+                        query_md->query_seq_num, query_md->client_id, query_md->retry_version,
+                        query_md->pending_remote_fragment_ids.size());
+            } else {
+                Debug("[SYNC-STALL] HandleSyncCallback Query[%lu:%lu:%lu] deferred dispatch: all deferred fragments executed LOCALLY (no remote pending). Progress OK.",
+                        query_md->query_seq_num, query_md->client_id, query_md->retry_version);
+                Debug("Sync-path deferred dispatch for Query[%lu:%lu:%lu]: all deferred fragments executed locally",
+                        query_md->query_seq_num, query_md->client_id, query_md->retry_version);
+            }
+        } else {
+            // Defensive no-op safety net: reached only when deferred_queries is empty, in
+            // which case sync_local_deferred_fragments is empty too (both are populated and
+            // cleared together by DispatchDeferredQueries / ClearMultiShardFanoutMetadata).
+            //
+            // Do NOT restore this as the sync-path handler for queries that DO have deferred
+            // fragments. Replaying frag.sql replays the *eager-captured* bindings, which are
+            // derived from an unsynchronized read and therefore differ across replicas; that
+            // divergence then survives the snapshot phase and prevents a result quorum. See
+            // the comment on the branch above.
+            //
+            // Kept (rather than deleted) so that any future path which clears deferred_queries
+            // without clearing sync_local_deferred_fragments still re-appends those local
+            // deferred reads to the authoritative read set, which the QueryReadSetMgr above
+            // cleared. Runs synchronously before RunRemainingLocalFragments so it completes
+            // before any async fragment completion can trigger SendQueryReply.
+            for (const auto &frag : query_md->sync_local_deferred_fragments) {
+                proto::ReadSet deferred_read_set;
+                QueryReadSetMgr deferred_rsm(&deferred_read_set, groupIdx, query_md->useOptimisticTxId);
+                std::string deferred_payload = table_store->EagerExecAndSnapshot(
+                    frag.sql, query_md->ts, query_md->snapshot_mgr, deferred_rsm,
+                    params.query_params.snapshotPrepared_k);
+                if(params.use_sharded_db){
+                    // LogShardedReadSetDebug("deferred-local-fragment[SYNC]",
+                    //         query_md,
+                    //         deferred_read_set,
+                    //         "",
+                    //         false);
+                    // Warning("Sync-path deferred local fragment result for Query[%lu:%lu:%lu] fragment=%lu table=%s. result = \n %s",
+                    //         query_md->query_seq_num,
+                    //         query_md->client_id,
+                    //         query_md->retry_version,
+                    //         frag.fragment_id,
+                    //         frag.table_name.c_str(),
+                    //         SummarizePayloadForWarning(deferred_payload, 5, 12).c_str());
+                }
+                AppendReadSet(query_md->queryResultReply->mutable_result()->mutable_query_read_set(), deferred_read_set);
+                query_md->local_fragment_payloads[frag.fragment_id] = std::move(deferred_payload);
+                query_md->local_fragment_table_names[frag.fragment_id] = frag.table_name;
+            }
         }
-        query_md->queryResultReply->mutable_result()->set_query_result(ExecMultiShardQuery(query_md, query_md->queryResultReply->mutable_result(), true));
-        query_md->has_result = true; 
-        UW_ASSERT(query_md->queryResultReply->mutable_result()->has_query_result());
+
+        if(!resolved_locally_after_dispatch) {
+            RunRemainingLocalFragments(query_md, queryId, query_md->ts);
+
+
+            if(!query_md->pending_local_fragment_ids.empty() || !query_md->pending_remote_fragment_ids.empty() || (!query_md->verified_remote_fragment_ids.empty() && params.direct_send_to_replica)) {
+                Debug("[SYNC-STALL] HandleSyncCallback Query[%lu:%lu:%lu] WAITING for remaining fragments: pending_local=%lu pending_remote={%s} verified_remote={%s} sync_deferred_dispatch=%d. (No progress until fragments arrive)",
+                    query_md->query_seq_num, query_md->client_id, query_md->retry_version,
+                    query_md->pending_local_fragment_ids.size(),
+                    FormatUint64Set(query_md->pending_remote_fragment_ids).c_str(),
+                    FormatUint64Set(query_md->verified_remote_fragment_ids).c_str(),
+                    query_md->sync_deferred_dispatch);
+                Debug("Waiting for remaining local/remote fragments %lu %lu %lu for Query[%lu:%lu:%lu]",
+                    query_md->pending_local_fragment_ids.size(),
+                    query_md->pending_remote_fragment_ids.size(),
+                    query_md->verified_remote_fragment_ids.size(),
+                    query_md->query_seq_num,
+                    query_md->client_id,
+                    query_md->retry_version);
+                q.release();
+                return;
+            }
+            query_md->queryResultReply->mutable_result()->set_query_result(ExecMultiShardQuery(query_md, query_md->queryResultReply->mutable_result(), true));
+            query_md->has_result = true;
+            UW_ASSERT(query_md->queryResultReply->mutable_result()->has_query_result());
+        }
     } else {
         query_md->queryResultReply->mutable_result()->set_query_result(ExecQuery(queryReadSetMgr, query_md, true));
         query_md->has_result = true; 
@@ -1368,7 +1530,7 @@ bool Server::SendingIntermediateQueryResult(QueryMetaData *query_md, proto::Quer
                 ? result->query_result_hash() : 
                 generateReadSetSingleHash(result->query_read_set());
             relay.set_result_hash(relay_read_set_hash);
-            // if (params.use_sharded_db && result->has_query_read_set()) {
+            if (params.use_sharded_db && result->has_query_read_set()) {
                 // LogShardedReadSetDebug("intermediate-relay",
                 //                        query_md,
                 //                        result->query_read_set(),
@@ -1379,7 +1541,7 @@ bool Server::SendingIntermediateQueryResult(QueryMetaData *query_md, proto::Quer
                 //         query_md->client_id,
                 //         query_md->retry_version,
                 //         SummarizePayloadForWarning(result->query_result(), 5, 12).c_str());
-            // }
+            }
             UW_ASSERT(query_md->has_relay_fragment_id);
             if (query_md->has_relay_fragment_id) {
                 relay.set_fragment_id(query_md->relay_fragment_id);
@@ -1527,9 +1689,17 @@ void Server::SendQueryReply(QueryMetaData *query_md, bool sync_reply){
 
     Debug("SendQuery Reply for Query[%lu:%lu:%lu]. ", query_md->query_seq_num, query_md->client_id, query_md->retry_version);
     if(query_md->sent_reply && !sync_reply) {
+        Debug("[SYNC-STALL] SendQueryReply Query[%lu:%lu:%lu] NO-SEND: sent_reply=1 && !sync_reply. (Reply suppressed as duplicate)",
+                query_md->query_seq_num, query_md->client_id, query_md->retry_version);
         Debug("Already sent reply for Query[%lu:%lu:%lu]. ", query_md->query_seq_num, query_md->client_id, query_md->retry_version);
         return;
     }
+    Debug("[SYNC-STALL] SendQueryReply ENTER Query[%lu:%lu:%lu] sync_reply=%d designated_for_reply=%d fanout_started=%d fanout_decomposed=%d has_result=%d has_tentative=%d verified_remote=%lu pending_remote=%lu relay_query_id_empty=%d original_client=%p",
+            query_md->query_seq_num, query_md->client_id, query_md->retry_version,
+            sync_reply, query_md->designated_for_reply, query_md->fanout_started,
+            query_md->fanout_is_decomposed, query_md->has_result, query_md->has_tentative_result,
+            query_md->verified_remote_fragment_ids.size(), query_md->pending_remote_fragment_ids.size(),
+            query_md->relay_query_id.empty(), static_cast<void *>(query_md->original_client));
 
     proto::QueryResultReply *queryResultReply = query_md->queryResultReply;
     proto::QueryResult *result = queryResultReply->mutable_result();
@@ -1566,6 +1736,9 @@ void Server::SendQueryReply(QueryMetaData *query_md, bool sync_reply){
 
             UW_ASSERT(query_md->original_client);
 
+            Debug("[SYNC-STALL] SendQueryReply Query[%lu:%lu:%lu] DRAINING %lu buffered fragment result(s) from queryID_to_result (query_id=%s)",
+                    query_md->query_seq_num, query_md->client_id, query_md->retry_version,
+                    inner_map.size(), BytesToHex(query_md->query_id, 16).c_str());
             for (auto& [fragment_id, result_data] : inner_map) {
                 Debug("rehandling result data from shard with fragment id %lu for query [%lu:%lu:%d]", fragment_id,
                     query_md->query_seq_num, query_md->client_id, query_md->retry_version);
@@ -1590,6 +1763,8 @@ void Server::SendQueryReply(QueryMetaData *query_md, bool sync_reply){
                 }
 
                 // erase safely using accessor
+                Debug("[SYNC-STALL] SendQueryReply Query[%lu:%lu:%lu] NO-SEND: drained buffered HASH results and returned early. (Query reply never sent to client)",
+                        query_md->query_seq_num, query_md->client_id, query_md->retry_version);
                 queryID_to_hash.erase(acc2);
                 return;
             }
@@ -1609,63 +1784,15 @@ void Server::SendQueryReply(QueryMetaData *query_md, bool sync_reply){
             query_md->query_seq_num, query_md->client_id, query_md->retry_version);
     }
 
-    const uint64_t begin_merge_readset = NowMonotonicMicros();
-    if(params.use_sharded_db && query_md->fanout_is_decomposed) {
-        // debug read set before and after merge
-        // const std::string before_merge_hash = result->has_query_result_hash()
-        //     ? result->query_result_hash()
-        //     : generateReadSetSingleHash(result->query_read_set());
-        // LogShardedReadSetDebug("before merge",
-        //                 query_md,
-        //                 result->query_read_set(),
-        //                 before_merge_hash,
-        //                 false);
-        // Warning("Merged results for Query[%lu:%lu:%lu]. result = \n %s",
-        //                 query_md->query_seq_num,
-        //                 query_md->client_id,
-        //                 query_md->retry_version,
-        //                 SummarizePayloadForWarning(result->query_result(), 5, 12).c_str());
-        MergeFragmentReadSetsIntoResult(query_md);
-        merge_readset_tracker.add(NowMonotonicMicros()-begin_merge_readset);
-    }
-    // MergeFragmentSnapshotsIntoSnapshotManager(query_md);
-    
-
-    // const bool sharded_with_remote_fragments =
-    //     params.use_sharded_db &&
-    //     query_md->designated_for_reply &&
-    //     query_md->fanout_started &&
-    //     (query_md->fanout_is_decomposed
-    //         ? !query_md->remote_fragment_payloads.empty()
-    //         : !query_md->remote_result_payloads.empty());
-    // if (sharded_with_remote_fragments && result->has_query_read_set()) {
-    //     const proto::ReadSet &final_rs = result->query_read_set();
-    //     Warning("Sharded remote-fragment read-set debug for Query[%lu:%lu:%lu]. mode=%s remote_payloads=%zu remote_read_sets=%zu reads=%d deps=%d preds=%d",
-    //             query_md->query_seq_num,
-    //             query_md->client_id,
-    //             query_md->retry_version,
-    //             query_md->fanout_is_decomposed ? "decomposed" : "whole",
-    //             query_md->fanout_is_decomposed
-    //                 ? query_md->remote_fragment_payloads.size()
-    //                 : query_md->remote_result_payloads.size(),
-    //             query_md->fanout_is_decomposed
-    //                 ? query_md->remote_fragment_read_sets.size()
-    //                 : query_md->remote_result_read_sets.size(),
-    //             final_rs.read_set_size(),
-    //             final_rs.deps_size(),
-    //             final_rs.read_predicates_size());
-    //     Warning("Sharded remote-fragment read-set hash for Query[%lu:%lu:%lu]: %s",
-    //             query_md->query_seq_num,
-    //             query_md->client_id,
-    //             query_md->retry_version,
-    //             BytesToHex(generateReadSetSingleHash(final_rs), 16).c_str());
-    // }
-
-
     // if result is not yet verified (verified remote fragments is not empty)
     if(params.direct_send_to_replica && params.use_sharded_db &&
         query_md->designated_for_reply && query_md->fanout_is_decomposed && !query_md->verified_remote_fragment_ids.empty()) {
         query_md->has_tentative_result = true;
+        Debug("[SYNC-STALL] SendQueryReply Query[%lu:%lu:%lu] NO-SEND: result tentative, %lu unverified remote fragment(s) {%s} still awaiting hash quorum. sync_reply=%d. (No reply to client until fragments verify)",
+                query_md->query_seq_num, query_md->client_id, query_md->retry_version,
+                query_md->verified_remote_fragment_ids.size(),
+                FormatUint64Set(query_md->verified_remote_fragment_ids).c_str(),
+                sync_reply);
         Debug("Tentative result computed, not sending yet, size is %lu for Query[%lu:%lu:%lu] and sync reply %lu",
                 query_md->verified_remote_fragment_ids.size(),
                 query_md->query_seq_num,
@@ -1675,6 +1802,23 @@ void Server::SendQueryReply(QueryMetaData *query_md, bool sync_reply){
         //TODO: need to save result???
         return;
     }
+
+    // Merge the remote fragments' read sets into the reply. Deliberately placed *after* the
+    // tentative early-return: with direct_send_to_replica the payload reaches the coordinator
+    // one hop ahead of the certifying hash, so SendQueryReply runs once for the tentative pass
+    // and again once the hash clears verification. Merging before the return meant both passes
+    // appended, and AppendReadSet does not de-duplicate -- every remote read, dep and predicate
+    // ended up in the reply twice. The client's std::unique only covers read_set, so duplicated
+    // read_predicates also fed generateReadSetSingleHash and could split the result quorum
+    // across replicas that saw a different payload/hash arrival order.
+    // merged_fragment_read_sets additionally covers a sync reply following a regular reply.
+    if(params.use_sharded_db && query_md->fanout_is_decomposed && !query_md->merged_fragment_read_sets) {
+        const uint64_t begin_merge_readset = NowMonotonicMicros();
+        MergeFragmentReadSetsIntoResult(query_md);
+        query_md->merged_fragment_read_sets = true;
+        merge_readset_tracker.add(NowMonotonicMicros()-begin_merge_readset);
+    }
+
     // 3) Cache read set
     bool testing_hash = false; //note, if this is on, the client will crash since it expects a read set but does not get one.
     const bool should_cache_read_set = testing_hash || (params.query_params.cacheReadSet && query_md->designated_for_reply);
@@ -1693,21 +1837,23 @@ void Server::SendQueryReply(QueryMetaData *query_md, bool sync_reply){
                 static_cast<void *>(query_md));
     }    
     if (params.use_sharded_db && result->has_query_read_set() && coordinator_fanout) {
-        // if(true) {
-        //     const std::string final_read_set_hash = result->has_query_result_hash()
-        //         ? result->query_result_hash()
-        //         : generateReadSetSingleHash(result->query_read_set());
-        //     LogShardedReadSetDebug("final-reply",
-        //                         query_md,
-        //                         result->query_read_set(),
-        //                         final_read_set_hash,
-        //                         false);
-        //     Warning("Sending final for Query[%lu:%lu:%lu]. result = \n %s",
-        //                     query_md->query_seq_num,
-        //                     query_md->client_id,
-        //                     query_md->retry_version,
-        //                     SummarizePayloadForWarning(result->query_result(), 5, 12).c_str());
-        // }
+        {
+            // Note: the read-set hash the commented-out LogShardedReadSetDebug below wants is
+            // deliberately not computed here -- it is a full blake3 pass over the read set on
+            // every reply and nothing live consumes it. Recompute it inside the call if the
+            // logging is ever re-enabled.
+            // LogShardedReadSetDebug(sync_reply ? "final-reply[SYNC]" : "final-reply[REGULAR]",
+            //                     query_md,
+            //                     result->query_read_set(),
+            //                     generateReadSetSingleHash(result->query_read_set()),
+            //                     false);
+            Debug("Sending final reply for Query[%lu:%lu:%lu] (sync_reply=%d). result = \n %s",
+                            query_md->query_seq_num,
+                            query_md->client_id,
+                            query_md->retry_version,
+                            sync_reply,
+                            SummarizePayloadForWarning(result->query_result(), 5, 12).c_str());
+        }
         Debug("Sending reply for query[%lu:%lu:%lu] with sql %s",
                     query_md->query_seq_num,
                     query_md->client_id,
@@ -1785,7 +1931,10 @@ void Server::SendQueryReply(QueryMetaData *query_md, bool sync_reply){
             // query_md->profile_send_start_us = NowMonotonicMicros();
             this->transport->SendMessage(this, *query_md->original_client, *queryResultReply);
             // query_md->profile_send_end_us = NowMonotonicMicros();
-            Debug("Sent Signed Query Result for Query[%lu:%lu]", result->query_seq_num(), result->client_id()); 
+            Debug("[SYNC-STALL] SendQueryReply Query[%lu:%lu:%lu] SENT (signed) to original_client=%p. sync_reply=%d req_id=%lu",
+                    query_md->query_seq_num, query_md->client_id, query_md->retry_version,
+                    static_cast<void *>(query_md->original_client), sync_reply, query_md->req_id);
+            Debug("Sent Signed Query Result for Query[%lu:%lu]", result->query_seq_num(), result->client_id());
             //delete queryResultReply;
             
             if(params.query_params.cacheReadSet && query_read_set != nullptr){ //Restore read set and deps to be cached
@@ -1800,6 +1949,9 @@ void Server::SendQueryReply(QueryMetaData *query_md, bool sync_reply){
         // query_md->profile_send_start_us = NowMonotonicMicros();
         this->transport->SendMessage(this, *query_md->original_client, *queryResultReply);
         // query_md->profile_send_end_us = NowMonotonicMicros();
+        Debug("[SYNC-STALL] SendQueryReply Query[%lu:%lu:%lu] SENT (unsigned) to original_client=%p. sync_reply=%d req_id=%lu",
+                query_md->query_seq_num, query_md->client_id, query_md->retry_version,
+                static_cast<void *>(query_md->original_client), sync_reply, query_md->req_id);
         Debug("Sent Query Result (no sigs) for Query[%lu:%lu]", result->query_seq_num(), result->client_id());
         //Note: In this branch result is still part of queryResultReply; thus it suffices to only allocate back to result.
         if(params.query_params.cacheReadSet && query_read_set != nullptr){ //Restore read set and deps to be cached
@@ -1858,6 +2010,8 @@ void Server::HandleShardedQueryResultData(const TransportAddress &remote, proto:
 
     queryMetaDataMap::accessor q;
     if (!queryMetaData.find(q, msg.query_id())) {
+        Debug("[SYNC-STALL] HandleShardedQueryResultData: query_md NOT FOUND for query_id=%s fragment=%lu source_group=%lu -> BUFFERED into queryID_to_result. (Result may never be drained if query_md is never created under this id -> coordinator hangs)",
+                BytesToHex(msg.query_id(), 16).c_str(), msg.fragment_id(), msg.source_group());
         Debug("Cannot find query ID %s in handle sharded query result data",
                 BytesToHex(msg.query_id(), 16).c_str());
         QueryIDBuffer::accessor acc;
@@ -1886,10 +2040,13 @@ void Server::HandleShardedQueryResultData(const TransportAddress &remote, proto:
         return;
     }
 
-    if(query_md->pending_remote_fragment_ids.find(msg.fragment_id()) == query_md->pending_remote_fragment_ids.end() && 
+    if(query_md->pending_remote_fragment_ids.find(msg.fragment_id()) == query_md->pending_remote_fragment_ids.end() &&
         query_md->remote_fragment_payloads.find(msg.fragment_id()) != query_md->remote_fragment_payloads.end()
         && ((msg.has_from_client() && !msg.from_client()) || !msg.has_from_client())) {
         // already received msg from client
+        Debug("[SYNC-STALL] HandleShardedQueryResultData Query[%lu:%lu:%lu] fragment=%lu DEDUP-DROP (not pending & payload already stored). sync_deferred_dispatch=%d pending_remote=%lu. (Dropped result -> if this fragment was needed, coordinator may hang)",
+                query_md->query_seq_num, query_md->client_id, query_md->retry_version,
+                msg.fragment_id(), query_md->sync_deferred_dispatch, query_md->pending_remote_fragment_ids.size());
         q.release();
         return;
     }
@@ -1926,7 +2083,9 @@ void Server::HandleShardedQueryResultData(const TransportAddress &remote, proto:
     } else {
         Warning("fragment ID: %lu fragment decomposed %lu for Query[%lu:%lu:%lu]", msg.has_fragment_id(), query_md->fanout_is_decomposed,
             query_md->query_seq_num, query_md->client_id, query_md->retry_version);
-        Panic("fanout is not decomposed");
+        // just ignore it?
+        return;
+        // Panic("fanout is not decomposed");
     }
     if(params.direct_send_to_replica) {
         Debug("Coordinator received sharded query result data for Query[%lu:%lu:%lu] fragment=%lu source_group=%lu",
@@ -1968,17 +2127,23 @@ void Server::HandleShardedQueryResultData(const TransportAddress &remote, proto:
     UW_ASSERT(query_md->fanout_is_decomposed);
     bool ready = query_md->pending_local_fragment_ids.empty() && query_md->pending_remote_fragment_ids.empty() && query_md->local_fragment_payloads.size() >= 1;
 
+    Debug("[SYNC-STALL] HandleShardedQueryResultData Query[%lu:%lu:%lu] recv fragment=%lu ready=%d pending_local=%lu pending_remote={%s} local_payloads=%lu sync_deferred_dispatch=%d",
+            query_md->query_seq_num, query_md->client_id, query_md->retry_version,
+            msg.fragment_id(), ready, query_md->pending_local_fragment_ids.size(),
+            FormatUint64Set(query_md->pending_remote_fragment_ids).c_str(),
+            query_md->local_fragment_payloads.size(), query_md->sync_deferred_dispatch);
+
     if (ready) {
         Debug("Coordinator has all required cross-shard inputs for Query[%lu:%lu:%lu]; sending merged reply",
                 query_md->query_seq_num,
                 query_md->client_id,
                 query_md->retry_version);
-        // LogShardedReadSetDebug("after receiving all remote query result data",
+        // LogShardedReadSetDebug("all-remote-received",
         //         query_md,
         //         query_md->queryResultReply->mutable_result()->query_read_set(),
         //         "",
         //         false);
-        // Warning("Receiving all remote query result data for Query[%lu:%lu:%lu]. result = \n %s",
+        // Warning("Received all remote query result data for Query[%lu:%lu:%lu]. result = \n %s",
         //                 query_md->query_seq_num,
         //                 query_md->client_id,
         //                 query_md->retry_version,
@@ -1986,8 +2151,24 @@ void Server::HandleShardedQueryResultData(const TransportAddress &remote, proto:
 
         if(query_md->profile_split_dispatch_us != 0) {
             wait_for_sharded_tracker.add(NowMonotonicMicros() - query_md->profile_split_dispatch_us);
+        } 
+        if(query_md->start_dispatch_deferred_us != 0) {
+            wait_for_sharded_tracker.add(NowMonotonicMicros() - query_md->start_dispatch_deferred_us);
         }
-        SendQueryReply(query_md);
+        if (query_md->sync_deferred_dispatch) {
+            // Sync-path deferred dispatch: the remote deferred fragments routed by
+            // HandleSyncCallback have all arrived. Merge across shards and finalize
+            // with a sync reply (mirrors the synchronous merge in HandleSyncCallback).
+            Debug("Sync-path deferred dispatch for Query[%lu:%lu:%lu]: all remote deferred fragments received; merging and sending sync reply",
+                    query_md->query_seq_num, query_md->client_id, query_md->retry_version);
+            query_md->queryResultReply->mutable_result()->set_query_result(
+                ExecMultiShardQuery(query_md, query_md->queryResultReply->mutable_result(), true));
+            query_md->has_result = true;
+            UW_ASSERT(query_md->queryResultReply->mutable_result()->has_query_result());
+            SendQueryReply(query_md, true);
+        } else {
+            SendQueryReply(query_md);
+        }
     } else {
         Debug("Coordinator waiting in result data for Query[%lu:%lu:%lu] sharded result data waiting for %lu fragments %lu local",
                 query_md->query_seq_num,

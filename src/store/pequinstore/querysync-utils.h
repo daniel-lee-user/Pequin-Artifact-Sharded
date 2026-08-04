@@ -35,6 +35,14 @@ bool IsNumericLiteral(const std::string &v);
 std::string EscapeSqlLiteral(const std::string &in);
 bool IsLikelyFullTableScanFragment(const std::string &fragment_sql);
 void CollectColumnValuesFromPayload(const std::string &payload, const std::vector<std::string> &column_candidates, std::set<std::string> *out_values);
+// Extract per-row values for a set of columns from a serialized payload.
+// per_col_candidates[c] is the candidate name list (e.g. {"i_id","item.i_id"}) for column c.
+// On success, out_rows[r][c] holds the value of column c in row r (empty string if the
+// field is empty). Returns false (and leaves out_rows untouched) if the payload cannot be
+// parsed or any requested column is absent — signalling the caller to fall back.
+bool ExtractPerRowColumnValues(const std::string &payload,
+                               const std::vector<std::vector<std::string>> &per_col_candidates,
+                               std::vector<std::vector<std::string>> *out_rows);
 std::string TruncateValueForWarning(const std::string &value, size_t max_len = 64);
 std::string SummarizePayloadForWarning(const std::string &payload, size_t max_rows, size_t max_cols);
 int64_t GetPayloadRowCount(const std::string &payload);
