@@ -64,6 +64,7 @@ ANALYSIS_TYPES = [
     "throughput_time",
     "client_failures",
     "norm_tput_bar",
+    "latency_time",
 ]
 
 # the original stats directory should have subdirectories, each corresponding to a single experiment run
@@ -93,6 +94,7 @@ def parse_original_stats_dir(original_stats_dir, output_dir, now_string, save_cs
             continue
         tput, latency = parse_stats_json(os.path.join(subdir_path, "stats.json"))
         if tput is None or latency is None:
+            print('latency or tput is none, skipping')
             continue
 
         overall_stats_df.loc[len(overall_stats_df)] = [analysis_name, num_clients, subdir, tput, latency]
@@ -100,6 +102,7 @@ def parse_original_stats_dir(original_stats_dir, output_dir, now_string, save_cs
         # Process log files
         logs_dir = os.path.join(subdir_path, "logs")
         if not os.path.exists(logs_dir):
+            print(f"Skipping {subdir_path} as it does not contain logs directory.")
             continue
         log_data_rows, byz_log_data_rows = parse_logs_dir(logs_dir, analysis_name, num_clients, num_byz_clients, subdir)
 
@@ -290,6 +293,53 @@ def tput_time_csv(logs_df, output_dir, now_string):
     out_df.to_csv(os.path.join(output_dir, f"{ANALYSIS_TYPES[5]}-{now_string}.csv"), index=False)
     return out_df, policy_change_time_s
 
+def lat_time_csv(logs_df, output_dir, now_string):
+    data = []
+
+    logs_df["commit_timestamp_ns"] = logs_df["commit_timestamp_ns"].astype(float)
+    logs_df["commit_timestamp_ns"] = logs_df["commit_timestamp_ns"] / 1e9
+    logs_df["latency_ns"] = logs_df["latency_ns"].astype(float)
+
+    policy_change_time_s = []
+    lat_interval_s = 2.5
+    for (experiment_name, exp_timestamp), group in logs_df.groupby(["experiment_name", "exp_timestamp"]):
+        # group by client_id and normalize each client's time to start at 0
+        # then combine all clients' data
+        # this ensures that we are not affected by clock skew between clients
+        combined_group = pd.DataFrame()
+        for client_id, client_group in group.groupby("client_id"):
+            client_group = client_group.sort_values(by=["commit_timestamp_ns"])
+            t0 = client_group["commit_timestamp_ns"].iloc[0]
+            client_group["commit_timestamp_ns"] = client_group["commit_timestamp_ns"] - t0
+            if int(client_id) == 0:
+                # find policy change time
+                policy_change = client_group[client_group["operation"] == "policy_change"]
+                if len(policy_change) > 0:
+                    policy_change_time_s = policy_change["commit_timestamp_ns"].tolist()
+                    print(f"{experiment_name}: policy change at {[f'{time:.2f}' for time in policy_change_time_s]}s")
+
+            combined_group = pd.concat([combined_group, client_group.loc[client_group["operation"] != "abort"]])
+
+        # calculate mean latency at intervals
+        time_bins = np.arange(0, combined_group["commit_timestamp_ns"].max(), lat_interval_s)
+        combined_group["time_bin"] = pd.cut(combined_group["commit_timestamp_ns"], bins=time_bins, right=False) # type: ignore
+        # latency is reported in ns, convert to ms
+        latency = combined_group.groupby("time_bin")["latency_ns"].mean() / 1e6
+
+        overall_latency = combined_group["latency_ns"].mean() / 1e6
+        print(f"{experiment_name}: avg latency {overall_latency:.2f} ms")
+
+        for i in range(1, len(time_bins)):
+            time_s = time_bins[i]
+            latency_value = latency.iat[i-1]
+            data.append([experiment_name, exp_timestamp, time_s, latency_value])
+
+    out_df = pd.DataFrame(data, columns=["experiment_name", "exp_timestamp", "time_s", "latency"])
+
+    out_df.sort_values(by=["experiment_name", "exp_timestamp"], inplace=True)
+    out_df.to_csv(os.path.join(output_dir, f"{ANALYSIS_TYPES[8]}-{now_string}.csv"), index=False)
+    return out_df, policy_change_time_s
+
 def create_lat_tput_plots(df, output_dir, now_string):
     fig, ax = plt.subplots(layout="constrained")
     fig.set_size_inches(8, 6)
@@ -322,11 +372,11 @@ def create_lat_tput_plots(df, output_dir, now_string):
         latency = client_groups["latency"].mean()
         ax.plot(tput, latency, "--o", label=experiment_name)
         # ax.plot(tput, latency, "--o", label=experiment_name, color=color_order[order.index(experiment_name)])
-    ax.legend(loc="upper center", ncol=3, fontsize=12, framealpha=0.5)
+    ax.legend(loc="upper center", ncol=2, fontsize=12, framealpha=0.5)
     # ax.legend(loc="upper left", ncol=1, fontsize=16, framealpha=0.5)
 
     # tpcc
-    # ax.set_ylim(bottom=0, top=120)
+    ax.set_ylim(bottom=0, top=25)
     # ax.set_yticks(np.arange(0, 121, 20))
     # seats
     # ax.set_ylim(bottom=0, top=50)
@@ -640,6 +690,39 @@ def create_tput_time_plot(tput_time_df, policy_change_time_s, output_dir, now_st
     plt.savefig(os.path.join(output_dir, f"{ANALYSIS_TYPES[5]}-{now_string}.pdf"), format="pdf", dpi=600, transparent=True)
     plt.close()
 
+def create_lat_time_plot(lat_time_df, policy_change_time_s, output_dir, now_string):
+    fig, ax = plt.subplots(layout="constrained")
+    fig.set_size_inches(8, 4)
+    ax.set_xlabel("Time (s)")
+    ax.set_ylabel("Mean Latency (ms)")
+    ax.grid(True)
+
+    for experiment_name, group in lat_time_df.groupby("experiment_name"):
+        # group by time_s to get average latency per time interval
+        time_groups = group.groupby("time_s")
+        latency = time_groups["latency"].mean()
+        ax.plot(latency, "-", label=experiment_name)
+
+    for i, policy_change_time in enumerate(policy_change_time_s):
+        # all policy changes have same line color, only label once in legend
+        label = "Policy Change" if i == 0 else None
+        ax.axvline(x=policy_change_time, color="black", linestyle="--", label=label)
+
+    ax.legend(loc="lower center", ncol=3, fontsize=16, framealpha=1.0)
+    ax.set_xlim(left=0, right=lat_time_df["time_s"].max())
+    ylims = ax.get_ylim()
+    ax.set_ylim(0, ylims[1] * 1.1)
+
+    for spine in ax.spines.values():
+        spine.set_visible(True)
+        spine.set_color("black")
+        spine.set_linewidth(1.0)
+    ax.tick_params(axis="both", which="both", length=5)
+
+    # plt.savefig(os.path.join(output_dir, f"{ANALYSIS_TYPES[8]}-{now_string}.png"))
+    plt.savefig(os.path.join(output_dir, f"{ANALYSIS_TYPES[8]}-{now_string}.pdf"), format="pdf", dpi=600, transparent=True)
+    plt.close()
+
 def create_client_failures_plot(client_failures_df, byz_client_df, output_dir, now_string, combined=False):
 
     target_num_byz_clients = [0, 2, 5]
@@ -936,3 +1019,12 @@ if __name__ == "__main__":
         create_client_failures_plot(client_failures_df, None, args.output_plot_dir, now_string)
     elif args.analysis_type == ANALYSIS_TYPES[7]:
         create_norm_tput_bar_plot(df, args.output_plot_dir, now_string, client_num=args.client_num, csv_path=args.csv)
+    elif args.analysis_type == ANALYSIS_TYPES[8]:
+        lat_time_df = pd.DataFrame()
+        policy_change_time_s = []
+        if args.csv:
+            lat_time_df = df
+            policy_change_time_s = [15,45]
+        else:
+            lat_time_df, policy_change_time_s = lat_time_csv(logs_df, args.output_csv_dir, now_string)
+        create_lat_time_plot(lat_time_df, policy_change_time_s, args.output_plot_dir, now_string)
