@@ -64,6 +64,29 @@ class Partitioner {
   virtual uint64_t operator()(const std::string &table_name, const google::protobuf::RepeatedPtrField<std::string> &col_values, uint64_t numShards, int group, const std::vector<int> &txnGroups) = 0;
   
   virtual bool is_replicated_table(const std::string &table_name) { return false; }
+
+  // Returns true when column_name is the shard-key column for the given table.
+  // Inputs are expected to be lower-cased; implementations should tolerate
+  // mixed case for robustness.  Default: false (unknown / not applicable).
+  virtual bool IsShardKeyColumn(const std::string& table_name,
+                                const std::string& column_name) const { return false; }
+
+  // Groups a set of shard-key values by the replica group they belong to.
+  // out maps group_idx -> subset of shard_key_values that route to that group.
+  // kAllShardsPartition as a key means the value couldn't be routed to a
+  // specific shard; callers should broadcast or fall back to single-dispatch.
+  // Default: puts all values under kAllShardsPartition (unknown routing).
+  virtual void GroupValuesByShard(
+      const std::string& table_name,
+      const std::vector<std::string>& shard_key_values,
+      uint64_t nshards,
+      uint64_t ngroups,
+      std::map<uint64_t, std::vector<std::string>>& out) const {
+    if (!shard_key_values.empty()) {
+      auto& v = out[kAllShardsPartition];
+      v.insert(v.end(), shard_key_values.begin(), shard_key_values.end());
+    }
+  }
 };
 
 // // Client-only query routing helper.
@@ -233,6 +256,12 @@ class SeatsSQLPartitioner : public Partitioner {
     return table_name == "country" || table_name == "airport" ||
       table_name == "airport_distance" || table_name == "airline";
   }
+  bool IsShardKeyColumn(const std::string& table_name,
+                        const std::string& column_name) const override;
+  void GroupValuesByShard(const std::string& table_name,
+                          const std::vector<std::string>& shard_key_values,
+                          uint64_t nshards, uint64_t ngroups,
+                          std::map<uint64_t, std::vector<std::string>>& out) const override;
  private:
   std::mt19937 &rd;
 };
@@ -255,6 +284,12 @@ class AuctionMarkSQLPartitioner : public Partitioner {
       table_name == "category" || table_name == "global_attribute_group"
       || table_name == "global_attribute_value";
   }
+  bool IsShardKeyColumn(const std::string& table_name,
+                        const std::string& column_name) const override;
+  void GroupValuesByShard(const std::string& table_name,
+                          const std::vector<std::string>& shard_key_values,
+                          uint64_t nshards, uint64_t ngroups,
+                          std::map<uint64_t, std::vector<std::string>>& out) const override;
  private:
   std::mt19937 &rd;
 };

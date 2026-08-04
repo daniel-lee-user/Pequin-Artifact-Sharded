@@ -716,7 +716,8 @@ uint64_t AuctionMarkSQLPartitioner::operator()(const std::string &table_name,
   if (is_key) {
     std::string token;
     if (table_name_lower == "useracct" ||
-        table_name_lower == "useracct_feedback") {
+        table_name_lower == "useracct_feedback" ||
+        table_name_lower == "useracct_item") {
       // Sharded by u_id (PK leading column).
       if (TryExtractNthDelimitedToken(input, 0, token) && TryParseUint64(token, shard_id)) {
         has_route = true;
@@ -732,8 +733,7 @@ uint64_t AuctionMarkSQLPartitioner::operator()(const std::string &table_name,
       }
     } else if(table_name_lower == "item_comment" ||
               table_name_lower == "item_attribute" || 
-              table_name_lower == "item_image" ||
-              table_name_lower == "useracct_item") {
+              table_name_lower == "item_image") {
       if (TryExtractNthDelimitedToken(input, 2, token) && TryParseUint64(token, shard_id)) {
         has_route = true;
       }
@@ -760,7 +760,7 @@ uint64_t AuctionMarkSQLPartitioner::operator()(const std::string &table_name,
     } else if (table_name_lower == "item_purchase") {
       has_route = TryExtractEqColumnValue(query_lower, "ip_ib_u_id", shard_id);
     } else if (table_name_lower == "useracct_item") {
-      has_route = TryExtractEqColumnValue(query_lower, "ui_i_u_id", shard_id);
+      has_route = TryExtractEqColumnValue(query_lower, "ui_u_id", shard_id);
     }
   }
 
@@ -790,7 +790,8 @@ uint64_t AuctionMarkSQLPartitioner::operator()(const std::string &table_name,
   bool has_route = false;
 
   if (table_name_lower == "useracct" ||
-      table_name_lower == "useracct_feedback") {
+      table_name_lower == "useracct_feedback" ||
+      table_name_lower == "useracct_item") {
     // Column 0 = u_id
     if (col_values.size() >= 1) {
       has_route = TryParseUint64(col_values.Get(0), shard_id);
@@ -805,8 +806,7 @@ uint64_t AuctionMarkSQLPartitioner::operator()(const std::string &table_name,
     }
   } else if (table_name_lower == "item_comment" ||
             table_name_lower == "item_attribute" || 
-            table_name_lower == "item_image" ||
-            table_name_lower == "useracct_item") {
+            table_name_lower == "item_image") {
     // Column 2 = ic_u_id / ia_u_id / ii_u_id / ui_i_u_id
     if (col_values.size() >= 3) {
       has_route = TryParseUint64(col_values.Get(2), shard_id);
@@ -818,6 +818,85 @@ uint64_t AuctionMarkSQLPartitioner::operator()(const std::string &table_name,
     return 0;
   }
   return shard_id % nshards;
+}
+
+void AuctionMarkSQLPartitioner::GroupValuesByShard(
+    const std::string& table_name,
+    const std::vector<std::string>& shard_key_values,
+    uint64_t nshards,
+    uint64_t ngroups,
+    std::map<uint64_t, std::vector<std::string>>& out) const {
+  const std::string tbl = ToLowerAscii(table_name);
+  // Replicated tables: any group can answer; broadcast to all.
+  const bool replicated = (tbl == "region" || tbl == "useracct_watch" ||
+                            tbl == "category" || tbl == "global_attribute_group" ||
+                            tbl == "global_attribute_value");
+  if (replicated) {
+    auto& v = out[kAllShardsPartition];
+    v.insert(v.end(), shard_key_values.begin(), shard_key_values.end());
+    return;
+  }
+  for (const auto& val : shard_key_values) {
+    uint64_t shard_id;
+    if (!TryParseUint64(val, shard_id)) {
+      out[kAllShardsPartition].push_back(val);
+    } else {
+      out[(shard_id % nshards) % ngroups].push_back(val);
+    }
+  }
+}
+
+bool AuctionMarkSQLPartitioner::IsShardKeyColumn(const std::string& table_name,
+                                                  const std::string& column_name) const {
+  const std::string tbl = ToLowerAscii(table_name);
+  const std::string col = ToLowerAscii(column_name);
+  if (tbl == "useracct")        return col == "u_id";
+  if (tbl == "useracct_feedback") return col == "uf_u_id";
+  if (tbl == "item")            return col == "i_u_id";
+  if (tbl == "item_bid")        return col == "ib_u_id";
+  if (tbl == "item_max_bid")    return col == "imb_u_id";
+  if (tbl == "item_comment")    return col == "ic_u_id";
+  if (tbl == "item_attribute")  return col == "ia_u_id";
+  if (tbl == "item_image")      return col == "ii_u_id";
+  if (tbl == "item_purchase")   return col == "ip_ib_u_id";
+  if (tbl == "useracct_item")   return col == "ui_u_id";
+  return false;
+}
+
+void SeatsSQLPartitioner::GroupValuesByShard(
+    const std::string& table_name,
+    const std::vector<std::string>& shard_key_values,
+    uint64_t nshards,
+    uint64_t ngroups,
+    std::map<uint64_t, std::vector<std::string>>& out) const {
+  const std::string tbl = ToLowerAscii(table_name);
+  // Replicated tables: broadcast to all groups.
+  const bool replicated = (tbl == "country" || tbl == "airport" ||
+                            tbl == "airport_distance" || tbl == "airline");
+  if (replicated) {
+    auto& v = out[kAllShardsPartition];
+    v.insert(v.end(), shard_key_values.begin(), shard_key_values.end());
+    return;
+  }
+  for (const auto& val : shard_key_values) {
+    uint64_t shard_id;
+    if (!TryParseUint64(val, shard_id)) {
+      out[kAllShardsPartition].push_back(val);
+    } else {
+      out[(shard_id % nshards) % ngroups].push_back(val);
+    }
+  }
+}
+
+bool SeatsSQLPartitioner::IsShardKeyColumn(const std::string& table_name,
+                                            const std::string& column_name) const {
+  const std::string tbl = ToLowerAscii(table_name);
+  const std::string col = ToLowerAscii(column_name);
+  if (tbl == "reservation")   return col == "r_f_id";
+  if (tbl == "customer")      return col == "c_id" || col == "c_id_str";
+  if (tbl == "frequent_flyer") return col == "ff_c_id" || col == "ff_c_id_str";
+  if (tbl == "flight")        return col == "f_id";
+  return false;
 }
 
 
