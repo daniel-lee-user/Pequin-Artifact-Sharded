@@ -37,6 +37,7 @@
 
   "_AUCTIONMARK_SQL_ARGS_": 0,
   "scale_factor": 1,
+  "partitioner": "auctionmark_sql",
 
   "client_abort_backoff": 2,
   "client_retry_aborted": true,
